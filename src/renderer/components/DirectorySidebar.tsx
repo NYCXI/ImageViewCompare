@@ -7,7 +7,7 @@ import {
   FolderOpen
 } from 'lucide-react';
 import { DirectoryEntryNode, DirectoryListing, Side } from '@shared/types';
-import { isRawExtension } from '@shared/constants';
+import { isRawExtension, isVideoExtension } from '@shared/constants';
 import { getBaseName, getFileExtension, useAppStore } from '@renderer/store/useAppStore';
 import { Button } from '@renderer/components/ui/Button';
 import { Badge } from '@renderer/components/ui/Badge';
@@ -118,7 +118,12 @@ const DirectoryTreePane: React.FC<DirectoryTreePaneProps> = ({ side, title }) =>
           const isActive = file.path === activeFilePath;
           const ext = (file.extension ?? getFileExtension(file.name)).toLowerCase();
           const isRaw = isRawExtension(ext);
-          const badgeLabel = ext.startsWith('.') ? ext.slice(1).toUpperCase() : 'RAW';
+          const isVideo = isVideoExtension(ext);
+          const badgeLabel = ext.startsWith('.')
+            ? ext.slice(1).toUpperCase()
+            : isVideo
+              ? 'VIDEO'
+              : 'RAW';
 
           return (
             <button
@@ -145,9 +150,9 @@ const DirectoryTreePane: React.FC<DirectoryTreePaneProps> = ({ side, title }) =>
                 />
                 <span className="truncate">{file.name}</span>
               </span>
-              {isRaw && (
+              {(isRaw || isVideo) && (
                 <Badge
-                  variant="neutral"
+                  variant={isVideo ? 'left' : 'neutral'}
                   className={
                     isActive
                       ? 'bg-white/20 text-[var(--primary-foreground)] dark:bg-black/20'

@@ -4,12 +4,29 @@ import { useAppStore } from '@renderer/store/useAppStore';
 import { FloatingPanel } from '@renderer/components/ui/FloatingPanel';
 
 function formatNum(value: number): string {
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+  if (!Number.isFinite(value)) {
+    if (Number.isNaN(value)) return 'NaN';
+    return value > 0 ? '+Inf' : '-Inf';
+  }
+  if (value === 0) return '0';
+  if (Number.isInteger(value) && Math.abs(value) < 1e6) {
+    return String(value);
+  }
+  const abs = Math.abs(value);
+  if (abs < 1e-4 || abs >= 1e6) {
+    return value.toExponential(3);
+  }
+  return value.toFixed(4).replace(/\.?0+$/, '');
 }
 
 function formatSignedDelta(value: number): string {
-  const rounded = Number.isInteger(value) ? String(value) : value.toFixed(1);
-  return value > 0 ? `+${rounded}` : rounded;
+  if (!Number.isFinite(value)) {
+    if (Number.isNaN(value)) return 'NaN';
+    return value > 0 ? '+Inf' : '-Inf';
+  }
+  if (value === 0) return '0';
+  const formatted = formatNum(value);
+  return value > 0 ? `+${formatted}` : formatted;
 }
 
 function formatChannelTuple(values: number[], channels: 1 | 3 | 4, luma: number): string {

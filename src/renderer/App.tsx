@@ -239,11 +239,13 @@ export const App: React.FC = () => {
 
         const inspected = await api.inspectPaths([
           'sample_data/04_hdr_gray_16bit.png',
-          'sample_data/07_seq_320x240_16bit_le.raw'
+          'sample_data/07_seq_320x240_16bit_le.raw',
+          'sample_data/10_seq_320x240_h264.mp4'
         ]);
 
         const pngInfo = inspected.find((p) => p.path.endsWith('04_hdr_gray_16bit.png'));
         const rawInfo = inspected.find((p) => p.path.endsWith('07_seq_320x240_16bit_le.raw'));
+        const videoInfo = inspected.find((p) => p.path.endsWith('10_seq_320x240_h264.mp4'));
 
         if (pngInfo) {
           const pngRes = await decodeImageFile(pngInfo.path, {
@@ -294,6 +296,23 @@ export const App: React.FC = () => {
           };
         }
 
+        if (videoInfo) {
+          const vidRes = await decodeImageFile(
+            videoInfo.path,
+            { width: 320, height: 240, bitDepth: 8, endian: 'le' },
+            1
+          );
+          if (!vidRes.ok) {
+            throw new Error('Failed to read sample MP4 video');
+          }
+          report.videoDecoded = {
+            width: vidRes.frame.width,
+            height: vidRes.frame.height,
+            totalFrames: vidRes.frame.totalFrames,
+            frame1Red: vidRes.frame.data[0] ?? 0
+          };
+        }
+
         const winState = await api.getWindowState();
         report.darkThemeActive = Boolean(winState.platform);
 
@@ -301,7 +320,8 @@ export const App: React.FC = () => {
           report.webgl2 &&
             report.shadersCompiled &&
             report.curtainOverlapVerified &&
-            report.darkThemeActive
+            report.darkThemeActive &&
+            (!videoInfo || report.videoDecoded)
         );
       } catch (err) {
         report.error = err instanceof Error ? err.message : String(err);
