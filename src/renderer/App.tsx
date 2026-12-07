@@ -106,7 +106,7 @@ export const App: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const state = useAppStore.getState();
 
-      // Cmd/Ctrl + B toggles sidebar (MailX / macOS native convention)
+      // Cmd/Ctrl + B toggles sidebar (macOS native convention)
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.altKey &&

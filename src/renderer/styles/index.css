@@ -14,7 +14,7 @@
   -moz-osx-font-smoothing: grayscale;
   color-scheme: light;
 
-  /* MailX-inspired calm neutral light tokens */
+  /* Calm neutral light theme tokens */
   --canvas: oklch(0.955 0.003 250);
   --island: oklch(1 0 0);
   --stage-bg: oklch(0.962 0.002 250);
@@ -158,7 +158,7 @@ html[data-translucent="true"].dark .app-canvas {
   background: color-mix(in oklab, var(--foreground) 28%, transparent);
 }
 
-/* Refined macOS / MailX range slider */
+/* Refined macOS-style range slider */
 input[type="range"].ivc-slider {
   -webkit-appearance: none;
   appearance: none;
