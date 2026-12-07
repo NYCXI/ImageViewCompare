@@ -1,0 +1,69 @@
+name: Cross-Platform Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --allow-build electron --allow-build esbuild --allow-build electron-winstaller || pnpm install --allow-build electron --allow-build esbuild --allow-build electron-winstaller
+      - run: pnpm typecheck
+      - run: pnpm vitest run
+      - run: pnpm build
+
+  build-desktop:
+    needs: test-and-typecheck
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: mac
+            cmd: pnpm exec electron-builder --mac dmg zip
+          - os: windows-latest
+            platform: win
+            cmd: pnpm exec electron-builder --win nsis zip
+          - os: ubuntu-latest
+            platform: linux
+            cmd: pnpm exec electron-builder --linux AppImage deb
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --allow-build electron --allow-build esbuild --allow-build electron-winstaller || pnpm install --allow-build electron --allow-build esbuild --allow-build electron-winstaller
+      - run: pnpm build
+      - name: Package application
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: ${{ matrix.cmd }}
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImageViewCompare-${{ matrix.platform }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.exe
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error

@@ -1,0 +1,43 @@
+{
+  "name": "image-view-compare",
+  "version": "1.0.0",
+  "description": "Cross-platform high-precision image viewer and side-by-side / split-curtain comparison tool supporting 8/16-bit PNG, JPEG, BMP, WebP and multi-frame YUV400 RAW streams.",
+  "main": "./out/main/index.js",
+  "author": "ImageViewCompare",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest",
+    "generate:samples": "node scripts/generate-samples.mjs",
+    "smoke": "electron ./out/main/index.js --smoke-test",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux"
+  },
+  "dependencies": {
+    "bmp-js": "^0.1.0",
+    "fast-png": "^6.2.0",
+    "jpeg-js": "^0.4.4",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "electron-vite": "^3.0.0",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.0"
+  }
+}

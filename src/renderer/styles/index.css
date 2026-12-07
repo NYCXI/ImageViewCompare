@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --app-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --app-font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --titlebar-height: 2.5rem;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color-scheme: light;
+
+  /* MailX-inspired calm neutral light tokens */
+  --canvas: oklch(0.955 0.003 250);
+  --island: oklch(1 0 0);
+  --stage-bg: oklch(0.962 0.002 250);
+  --popover: oklch(1 0 0);
+  --glass: rgba(255, 255, 255, 0.78);
+  --glass-subtle: rgba(255, 255, 255, 0.56);
+
+  --foreground: oklch(0.18 0.008 255);
+  --muted: oklch(0.945 0.003 250);
+  --muted-foreground: oklch(0.50 0.01 255);
+
+  --primary: oklch(0.205 0.008 255);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.955 0.003 250);
+  --secondary-foreground: oklch(0.22 0.008 255);
+
+  --border: oklch(0 0 0 / 8%);
+  --border-strong: oklch(0 0 0 / 13%);
+  --selection: oklch(0 0 0 / 5%);
+  --ring: oklch(0.58 0.08 245);
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --shadow-island: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 20px rgba(15, 23, 42, 0.06);
+  --shadow-floating: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+
+  --motion-fast: 150ms;
+  --motion-medium: 200ms;
+  --ease-out-soft: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.dark {
+  color-scheme: dark;
+
+  --canvas: oklch(0.145 0.006 255);
+  --island: oklch(0.19 0.007 255);
+  --stage-bg: oklch(0.135 0.006 255);
+  --popover: oklch(0.21 0.007 255);
+  --glass: rgba(28, 31, 38, 0.78);
+  --glass-subtle: rgba(28, 31, 38, 0.56);
+
+  --foreground: oklch(0.955 0.003 250);
+  --muted: oklch(0.25 0.007 255);
+  --muted-foreground: oklch(0.67 0.01 255);
+
+  --primary: oklch(0.935 0.003 250);
+  --primary-foreground: oklch(0.18 0.007 255);
+  --secondary: oklch(0.25 0.007 255);
+  --secondary-foreground: oklch(0.93 0.003 250);
+
+  --border: oklch(1 0 0 / 9%);
+  --border-strong: oklch(1 0 0 / 15%);
+  --selection: oklch(1 0 0 / 7%);
+  --ring: oklch(0.68 0.1 245);
+
+  --shadow-island: 0 2px 8px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.32);
+  --shadow-floating: 0 8px 24px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+/* Native macOS under-window vibrancy: let desktop tint breathe through canvas & sidebar while island stays crisp */
+html[data-translucent="true"],
+html[data-translucent="true"] body {
+  background-color: transparent !important;
+}
+
+html[data-translucent="true"] .app-canvas {
+  background-color: rgba(244, 245, 248, 0.55);
+}
+
+html[data-translucent="true"].dark .app-canvas {
+  background-color: rgba(20, 22, 27, 0.58);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--app-font-sans);
+    background-color: var(--canvas);
+    color: var(--foreground);
+    overflow: hidden;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-nums {
+  font-family: var(--app-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.no-spinner {
+  -moz-appearance: textfield;
+}
+
+.no-spinner::-webkit-outer-spin-button,
+.no-spinner::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.stage-no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Thin, restrained native-style scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--foreground) 16%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--foreground) 28%, transparent);
+}
+
+/* Refined macOS / MailX range slider */
+input[type="range"].ivc-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--foreground) 14%, transparent);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].ivc-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: var(--island);
+  border: 1.5px solid color-mix(in oklab, var(--foreground) 38%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  cursor: pointer;
+  transition: transform 0.12s var(--ease-out-soft), border-color 0.12s var(--ease-out-soft);
+}
+
+input[type="range"].ivc-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  border-color: var(--foreground);
+}
+
+input[type="range"].ivc-slider::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: var(--island);
+  border: 1.5px solid color-mix(in oklab, var(--foreground) 38%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  cursor: pointer;
+}
