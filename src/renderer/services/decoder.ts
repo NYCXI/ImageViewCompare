@@ -2,7 +2,12 @@
 import bmp from 'bmp-js';
 import { convertIndexedToRgb, decode as decodePng } from 'fast-png';
 import jpeg from 'jpeg-js';
-import { isRawExtension } from '../../shared/constants';
+import {
+  bitDepthForSampleType,
+  isRawExtension,
+  isVideoExtension,
+  resolveSampleType
+} from '../../shared/constants';
 import type {
   ColorModel,
   DecodedImageFrame,
@@ -38,17 +43,14 @@ function getMimeType(ext: string): string | undefined {
 }
 
 /**
- * Compute exact min and max pixel values across color channels.
+ * Compute exact finite min and max pixel values across color channels.
  * When `channels === 4`, the alpha channel (`i % 4 === 3`) is skipped.
+ * Non-finite float samples (`NaN`, `±Infinity`) are ignored.
  */
 export function computeMinMax(
-  data: Uint8Array | Uint16Array,
+  data: Uint8Array | Uint16Array | Float32Array,
   channels: 1 | 3 | 4
 ): { min: number; max: number } {
-  if (data.length === 0) {
-    return { min: 0, max: 0 };
-  }
-
   let min = Infinity;
   let max = -Infinity;
 
@@ -56,19 +58,21 @@ export function computeMinMax(
     for (let i = 0; i < data.length; i++) {
       if (i % 4 === 3) continue;
       const v = data[i];
+      if (!Number.isFinite(v)) continue;
       if (v < min) min = v;
       if (v > max) max = v;
     }
   } else {
     for (let i = 0; i < data.length; i++) {
       const v = data[i];
+      if (!Number.isFinite(v)) continue;
       if (v < min) min = v;
       if (v > max) max = v;
     }
   }
 
   if (min === Infinity) {
-    return { min: 0, max: 0 };
+    return data instanceof Float32Array ? { min: 0, max: 1 } : { min: 0, max: 0 };
   }
   return { min, max };
 }
@@ -635,6 +639,7 @@ export async function decodeImageFile(
         return { ok: false, rawError: res.error };
       }
 
+      const sampleType = resolveSampleType(rawConfig);
       const { min, max } = computeMinMax(res.data, 1);
       return {
         ok: true,
@@ -647,7 +652,8 @@ export async function decodeImageFile(
           height: rawConfig.height,
           channels: 1,
           colorModel: 'gray',
-          bitDepth: rawConfig.bitDepth,
+          bitDepth: bitDepthForSampleType(sampleType),
+          sampleType,
           data: res.data,
           actualMin: min,
           actualMax: max,
@@ -655,6 +661,46 @@ export async function decodeImageFile(
           totalFrames: res.totalFrames,
           hasTrailingBytes: res.hasTrailingBytes,
           remainderBytes: res.remainderBytes
+        }
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+
+  if (isVideoExtension(ext)) {
+    try {
+      const res = await window.electronAPI.readVideoFrame(filePath, frameIndex);
+      if (!res.ok) {
+        return { ok: false, error: res.error.message };
+      }
+
+      const { min, max } = computeMinMax(res.data, res.channels);
+      return {
+        ok: true,
+        frame: {
+          filePath,
+          fileName,
+          format: normalizeFormatName(ext),
+          isRaw: false,
+          isVideo: true,
+          videoCodec: res.codec,
+          videoFps: res.fps,
+          videoPixFmt: res.pixFmt,
+          width: res.width,
+          height: res.height,
+          channels: res.channels,
+          colorModel: res.channels === 1 ? 'gray' : 'rgb',
+          bitDepth: res.bitDepth,
+          sampleType: res.sampleType,
+          data: res.data,
+          actualMin: min,
+          actualMax: max,
+          frameIndex: res.frameIndex,
+          totalFrames: res.totalFrames
         }
       };
     } catch (err) {

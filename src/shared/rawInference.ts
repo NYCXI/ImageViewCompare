@@ -1,5 +1,5 @@
 import { COMMON_RAW_RESOLUTIONS } from './constants';
-import type { Endianness, RawBitDepth, RawParseConfig } from './types';
+import type { Endianness, RawBitDepth, RawParseConfig, SampleType } from './types';
 
 export interface RawInferenceResult {
   config: RawParseConfig;
@@ -18,7 +18,11 @@ function isValidDimension(n: number): boolean {
  * Infer RAW image parsing configuration from filename conventions.
  * Supports patterns like:
  * - Dimensions: `1920x1080`, `1920X1080`, `w1920_h1080`, `640*480`
- * - Bit depth: `16bit`/`uint16`/`u16`/`10bit`/`12bit`/`14bit` -> 16; `8bit`/`uint8`/`u8` -> 8
+ * - Sample type / bit depth:
+ *   - `fp32`/`f32`/`float32`/`float`/`32bit` -> 32-bit float (`float32`)
+ *   - `fp16`/`f16`/`float16`/`16bit_float`/`half` -> 16-bit half float (`float16`)
+ *   - `16bit`/`uint16`/`u16`/`10bit`/`12bit`/`14bit` -> 16-bit uint
+ *   - `8bit`/`uint8`/`u8` -> 8-bit uint
  * - Endianness: `_be`/`bigendian`/`-be` -> `'be'`; `_le`/`littleendian`/`-le` -> `'le'`
  */
 export function inferRawConfigFromFilename(
@@ -29,6 +33,7 @@ export function inferRawConfigFromFilename(
   let width = fallback.width;
   let height = fallback.height;
   let bitDepth: RawBitDepth = fallback.bitDepth;
+  let sampleType: SampleType | undefined = fallback.sampleType;
   let endian: Endianness = fallback.endian;
 
   let inferredWidthHeight = false;
@@ -62,7 +67,13 @@ export function inferRawConfigFromFilename(
     }
   }
 
-  // 2. Bit depth (allow optional le/be suffix directly attached, e.g., u16le, 16bitbe)
+  // 2. Sample type & bit depth (check float tokens before integer bit depths)
+  const fp32Match = baseName.match(
+    /(?:^|[^a-z0-9])(?:fp32|f32|float32|32[_-]?bits?[_-]?f(?:loat)?|32f|32[_-]?bits?|float)(?=(?:le|be)?(?:[^a-z0-9]|$))/i
+  );
+  const fp16Match = baseName.match(
+    /(?:^|[^a-z0-9])(?:fp16|f16|float16|16[_-]?bits?[_-]?f(?:loat)?|16f|half)(?=(?:le|be)?(?:[^a-z0-9]|$))/i
+  );
   const bit16Match = baseName.match(
     /(?:^|[^a-z0-9])(?:(?:16|14|12|10)[_-]?bits?|uint16|u16)(?=(?:le|be)?(?:[^a-z0-9]|$))/i
   );
@@ -70,20 +81,30 @@ export function inferRawConfigFromFilename(
     /(?:^|[^a-z0-9])(?:8[_-]?bits?|uint8|u8)(?=(?:le|be)?(?:[^a-z0-9]|$))/i
   );
 
-  if (bit16Match) {
+  if (fp32Match) {
+    bitDepth = 32;
+    sampleType = 'float32';
+    inferredBitDepth = true;
+  } else if (fp16Match) {
     bitDepth = 16;
+    sampleType = 'float16';
+    inferredBitDepth = true;
+  } else if (bit16Match) {
+    bitDepth = 16;
+    sampleType = undefined;
     inferredBitDepth = true;
   } else if (bit8Match) {
     bitDepth = 8;
+    sampleType = undefined;
     inferredBitDepth = true;
   }
 
   // 3. Endianness
   const beMatch = baseName.match(
-    /(?:(?:^|[_\-.])be(?=$|[_\-.])|big[_-]?endian|(?:(?:16|14|12|10)[_-]?bits?|uint16|u16)be(?=$|[^a-z0-9]))/i
+    /(?:(?:^|[_\-.])be(?=$|[_\-.])|big[_-]?endian|(?:fp32|f32|float32|fp16|f16|float16|32[_-]?bits?|float|(?:16|14|12|10)[_-]?bits?|uint16|u16)be(?=$|[^a-z0-9]))/i
   );
   const leMatch = baseName.match(
-    /(?:(?:^|[_\-.])le(?=$|[_\-.])|little[_-]?endian|(?:(?:16|14|12|10)[_-]?bits?|uint16|u16)le(?=$|[^a-z0-9]))/i
+    /(?:(?:^|[_\-.])le(?=$|[_\-.])|little[_-]?endian|(?:fp32|f32|float32|fp16|f16|float16|32[_-]?bits?|float|(?:16|14|12|10)[_-]?bits?|uint16|u16)le(?=$|[^a-z0-9]))/i
   );
 
   if (beMatch) {
@@ -94,8 +115,13 @@ export function inferRawConfigFromFilename(
     inferredEndian = true;
   }
 
+  const config: RawParseConfig =
+    sampleType !== undefined
+      ? { width, height, bitDepth, endian, sampleType }
+      : { width, height, bitDepth, endian };
+
   return {
-    config: { width, height, bitDepth, endian },
+    config,
     inferredWidthHeight,
     inferredBitDepth,
     inferredEndian
@@ -125,8 +151,8 @@ export function suggestResolutionsForSize(
   const candidates: Candidate[] = [];
 
   for (const res of COMMON_RAW_RESOLUTIONS) {
-    for (const bitDepth of [16, 8] as const) {
-      const bpp = bitDepth === 16 ? 2 : 1;
+    for (const bitDepth of [16, 8, 32] as const) {
+      const bpp = bitDepth === 32 ? 4 : bitDepth === 16 ? 2 : 1;
       const frameBytes = res.width * res.height * bpp;
       if (frameBytes > 0 && fileSize >= frameBytes) {
         candidates.push({
@@ -146,6 +172,10 @@ export function suggestResolutionsForSize(
     }
     if (b.frameBytes !== a.frameBytes) {
       return b.frameBytes - a.frameBytes;
+    }
+    // Prefer standard integer bit depths over 32-bit float on exact byte-size ties
+    if ((a.bitDepth === 32) !== (b.bitDepth === 32)) {
+      return a.bitDepth === 32 ? 1 : -1;
     }
     return b.bitDepth - a.bitDepth;
   });

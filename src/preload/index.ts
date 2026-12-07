@@ -28,6 +28,9 @@ const electronAPI: ElectronAPI = {
   readRawFrame: (filePath: string, config: RawParseConfig, frameIndex: number) => {
     return ipcRenderer.invoke('raw:readFrame', filePath, config, frameIndex);
   },
+  readVideoFrame: (filePath: string, frameIndex: number) => {
+    return ipcRenderer.invoke('video:readFrame', filePath, frameIndex);
+  },
   scanRawGlobalMinMax: (scanId: string, filePath: string, config: RawParseConfig) => {
     return ipcRenderer.invoke('raw:scanGlobalMinMax', scanId, filePath, config);
   },

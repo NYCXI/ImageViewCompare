@@ -2,6 +2,8 @@ import type {
   CompareLayout,
   DecodedImageFrame,
   InterpolationMethod,
+  RawBitDepth,
+  SampleType,
   Side,
   ViewMode
 } from '../../shared/types';
@@ -15,7 +17,8 @@ export interface SidePixelSample {
   alignedValues: number[];
   alignedLuma: number;
   channels: 1 | 3 | 4;
-  bitDepth: 8 | 16;
+  bitDepth: RawBitDepth;
+  sampleType?: SampleType;
 }
 
 export interface PixelInspectionResult {
@@ -88,7 +91,8 @@ function sampleSideAtTargetCoord(
       alignedValues: [...exact.values],
       alignedLuma: exact.luma,
       channels: frame.channels,
-      bitDepth: frame.bitDepth
+      bitDepth: frame.bitDepth,
+      sampleType: frame.sampleType
     };
   }
 
@@ -110,7 +114,8 @@ function sampleSideAtTargetCoord(
     alignedValues,
     alignedLuma: computeLuma(alignedValues),
     channels: frame.channels,
-    bitDepth: frame.bitDepth
+    bitDepth: frame.bitDepth,
+    sampleType: frame.sampleType
   };
 }
 

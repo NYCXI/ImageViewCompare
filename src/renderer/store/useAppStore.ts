@@ -15,12 +15,18 @@ import {
   RawParseConfig,
   RawReadError,
   ResolvedTheme,
+  SampleType,
   Side,
   SliderCeiling,
   ThemeMode,
   ViewMode
 } from '@shared/types';
-import { DEFAULT_RAW_CONFIG, isRawExtension } from '@shared/constants';
+import {
+  DEFAULT_RAW_CONFIG,
+  isFloatSampleType,
+  isRawExtension,
+  resolveSampleType
+} from '@shared/constants';
 import { inferRawConfigFromFilename } from '@shared/rawInference';
 import { computePairedStep } from '@shared/pairing';
 import { decodeImageFile } from '@renderer/services/decoder';
@@ -72,6 +78,9 @@ export interface AppState {
   showFloatingHud: boolean;
   linkMinMax: boolean;
   minMaxScope: MinMaxScope;
+  frameOffset: number;
+  pinFrameOffset: boolean;
+  syncFrameCursor: number;
   viewport: ViewportState;
   stageSize: { width: number; height: number };
   hoverInspection: PixelInspectionResult | null;
@@ -114,6 +123,9 @@ export interface AppActions {
     options?: { preserveRootDir?: boolean; skipFit?: boolean }
   ) => Promise<void>;
   setFrameIndex: (side: Side, nextFrameIndex: number) => Promise<void>;
+  setSyncFrameCursor: (cursor: number) => Promise<void>;
+  setFrameOffset: (offset: number) => Promise<void>;
+  togglePinFrameOffset: () => void;
   applyRawConfig: (side: Side, config: RawParseConfig) => Promise<void>;
   setMinMax: (side: Side, min: number, max: number) => void;
   setSliderCeiling: (side: Side, ceiling: SliderCeiling) => void;
@@ -253,6 +265,81 @@ export function normalizeAutoRange(min: number, max: number): { min: number; max
   return { min, max };
 }
 
+export function normalizeFloatAutoRange(min: number, max: number): { min: number; max: number } {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) {
+    return { min: 0, max: 1 };
+  }
+  if (min === max) {
+    if (max > 0) return { min: 0, max };
+    if (max < 0) return { min: max, max: 0 };
+    return { min: 0, max: 1 };
+  }
+  return min <= max ? { min, max } : { min: max, max: min };
+}
+
+export function getFrameSampleType(frame: DecodedImageFrame | null | undefined): SampleType | null {
+  if (!frame) return null;
+  return (
+    frame.sampleType ??
+    (frame.data instanceof Float32Array
+      ? 'float32'
+      : frame.bitDepth === 8
+        ? 'uint8'
+        : frame.bitDepth === 32
+          ? 'float32'
+          : 'uint16')
+  );
+}
+
+export function isFloatFrame(frame: DecodedImageFrame | null | undefined): boolean {
+  const st = getFrameSampleType(frame);
+  return st === 'float16' || st === 'float32';
+}
+
+export function isDynamicRangeFrame(frame: DecodedImageFrame | null | undefined): boolean {
+  const st = getFrameSampleType(frame);
+  return st !== null && st !== 'uint8';
+}
+
+export interface SyncedFrameTargets {
+  minCursor: number;
+  maxCursor: number;
+  clampedCursor: number;
+  leftIndex: number;
+  rightIndex: number;
+  leftClamped: boolean;
+  rightClamped: boolean;
+}
+
+export function computeSyncedFrameTargets(
+  leftTotal: number,
+  rightTotal: number,
+  cursor: number,
+  offset: number
+): SyncedFrameTargets {
+  const safeOffset = Number.isFinite(offset) ? Math.trunc(offset) : 0;
+  const minCursor = Math.min(0, -safeOffset);
+  const maxCursor = Math.max(
+    Math.max(0, leftTotal - 1),
+    Math.max(0, rightTotal - 1) - safeOffset
+  );
+  const roundedCursor = Number.isFinite(cursor) ? Math.round(cursor) : 0;
+  const clampedCursor = clamp(roundedCursor, minCursor, maxCursor);
+  const leftIndex = clamp(clampedCursor, 0, Math.max(0, leftTotal - 1));
+  const rightIndex = clamp(clampedCursor + safeOffset, 0, Math.max(0, rightTotal - 1));
+  const leftClamped = clampedCursor < 0 || clampedCursor >= leftTotal;
+  const rightClamped = clampedCursor + safeOffset < 0 || clampedCursor + safeOffset >= rightTotal;
+  return {
+    minCursor,
+    maxCursor,
+    clampedCursor,
+    leftIndex,
+    rightIndex,
+    leftClamped,
+    rightClamped
+  };
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
@@ -346,6 +433,9 @@ function createInitialState(): AppState {
     showFloatingHud: true,
     linkMinMax: true,
     minMaxScope: 'frame',
+    frameOffset: 0,
+    pinFrameOffset: false,
+    syncFrameCursor: 0,
     viewport: { zoom: 1, panX: 0, panY: 0 },
     stageSize: { width: 1200, height: 800 },
     hoverInspection: null,
@@ -357,7 +447,7 @@ function createInitialState(): AppState {
 }
 
 export function buildRawScanKey(filePath: string, config: RawParseConfig): string {
-  return `${filePath}|${config.width}x${config.height}|${config.bitDepth}|${config.endian}`;
+  return `${filePath}|${config.width}x${config.height}|${resolveSampleType(config)}|${config.endian}`;
 }
 
 export function getEffectiveAutoBounds(
@@ -365,7 +455,7 @@ export function getEffectiveAutoBounds(
   scope: MinMaxScope
 ): { min: number; max: number } | null {
   if (!slot.frame) return null;
-  if (slot.frame.bitDepth === 8) {
+  if (getFrameSampleType(slot.frame) === 'uint8') {
     return { min: 0, max: 255 };
   }
   if (
@@ -380,16 +470,25 @@ export function getEffectiveAutoBounds(
   return { min: slot.frame.actualMin, max: slot.frame.actualMax };
 }
 
-function computeAutoMinMaxFromBounds(
-  bitDepth: 8 | 16,
+function computeAutoMinMaxFromSampleType(
+  sampleType: SampleType,
   rawMin: number,
   rawMax: number
 ): MinMaxWindow {
-  if (bitDepth === 8) {
+  if (sampleType === 'uint8') {
     return {
       min: 0,
       max: 255,
       sliderCeiling: 1023,
+      isManualLocked: false
+    };
+  }
+  if (isFloatSampleType(sampleType)) {
+    const { min, max } = normalizeFloatAutoRange(rawMin, rawMax);
+    return {
+      min,
+      max,
+      sliderCeiling: 65535,
       isManualLocked: false
     };
   }
@@ -402,12 +501,26 @@ function computeAutoMinMaxFromBounds(
   };
 }
 
+function computeAutoMinMaxFromFrame(frame: DecodedImageFrame): MinMaxWindow {
+  if (frame.isVideo && !isFloatFrame(frame) && frame.bitDepth === 16) {
+    return {
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    };
+  }
+  const sampleType = getFrameSampleType(frame) ?? 'uint8';
+  return computeAutoMinMaxFromSampleType(sampleType, frame.actualMin, frame.actualMax);
+}
+
 function computeAutoMinMaxForSlot(slot: SideSlotState, scope: MinMaxScope): MinMaxWindow {
   const frame = slot.frame;
   if (!frame) return createInitialMinMax();
   const bounds = getEffectiveAutoBounds(slot, scope);
   if (!bounds) return createInitialMinMax();
-  return computeAutoMinMaxFromBounds(frame.bitDepth, bounds.min, bounds.max);
+  const sampleType = getFrameSampleType(frame) ?? 'uint8';
+  return computeAutoMinMaxFromSampleType(sampleType, bounds.min, bounds.max);
 }
 
 function computeUnionAutoMinMaxForSlots(
@@ -422,16 +535,18 @@ function computeUnionAutoMinMaxForSlots(
   }
   const rawMin = Math.min(leftBounds.min, rightBounds.min);
   const rawMax = Math.max(leftBounds.max, rightBounds.max);
-  return computeAutoMinMaxFromBounds(16, rawMin, rawMax);
+  const sampleType: SampleType =
+    isFloatFrame(leftSlot.frame) && isFloatFrame(rightSlot.frame) ? 'float32' : 'uint16';
+  return computeAutoMinMaxFromSampleType(sampleType, rawMin, rawMax);
 }
 
-function isLinked16BitPair(state: AppState): boolean {
-  return (
-    state.viewMode === 'compare' &&
-    state.linkMinMax &&
-    state.left.frame?.bitDepth === 16 &&
-    state.right.frame?.bitDepth === 16
-  );
+export function isLinkedDynamicPair(state: AppState): boolean {
+  if (state.viewMode !== 'compare' || !state.linkMinMax) return false;
+  const leftType = getFrameSampleType(state.left.frame);
+  const rightType = getFrameSampleType(state.right.frame);
+  if (!leftType || !rightType) return false;
+  if (leftType === 'uint16' && rightType === 'uint16') return true;
+  return isFloatFrame(state.left.frame) && isFloatFrame(state.right.frame);
 }
 
 function computeFitViewport(state: AppState): ViewportState {
@@ -459,7 +574,7 @@ function otherSideOf(side: Side): Side {
 
 function applyAutoMinMaxAcrossState(s: AppState): AppState {
   const nextState: AppState = { ...s };
-  if (isLinked16BitPair(nextState) && nextState.left.frame && nextState.right.frame) {
+  if (isLinkedDynamicPair(nextState) && nextState.left.frame && nextState.right.frame) {
     if (!nextState.left.minMax.isManualLocked && !nextState.right.minMax.isManualLocked) {
       const union = computeUnionAutoMinMaxForSlots(
         nextState.left,
@@ -485,10 +600,19 @@ function applyAutoMinMaxAcrossState(s: AppState): AppState {
 }
 
 export const useAppStore = create<AppStore>((set, get) => {
+  type PendingFrameRequest = {
+    nextFrameIndex: number;
+    options?: { resetMinMaxIfUnlocked?: boolean; fitIfChanged?: boolean };
+    fileSeq: number;
+  };
+
   const fileLoadSeq: Record<Side, number> = { left: 0, right: 0 };
   const frameLoadSeq: Record<Side, number> = { left: 0, right: 0 };
   const globalScanSeq: Record<Side, number> = { left: 0, right: 0 };
   const activeScanIds: Record<Side, string | null> = { left: null, right: null };
+  const inFlightFramePump: Record<Side, Promise<void> | null> = { left: null, right: null };
+  const pendingFrameRequest: Record<Side, PendingFrameRequest | null> = { left: null, right: null };
+  const activeFrameTarget: Record<Side, number | null> = { left: null, right: null };
 
   const cancelScanForSide = (side: Side): void => {
     globalScanSeq[side]++;
@@ -501,7 +625,13 @@ export const useAppStore = create<AppStore>((set, get) => {
 
   const ensureGlobalScanForSide = async (side: Side): Promise<void> => {
     const slot = get()[side];
-    if (!slot.filePath || !slot.frame || slot.frame.bitDepth !== 16 || slot.frame.totalFrames <= 1) {
+    if (
+      !slot.filePath ||
+      !slot.frame ||
+      slot.frame.isVideo ||
+      !isDynamicRangeFrame(slot.frame) ||
+      slot.frame.totalFrames <= 1
+    ) {
       return;
     }
 
@@ -604,86 +734,157 @@ export const useAppStore = create<AppStore>((set, get) => {
     });
   };
 
-  const loadSingleFrameOnSide = async (
+  const loadSingleFrameOnSide = (
     side: Side,
     nextFrameIndex: number,
     options?: { resetMinMaxIfUnlocked?: boolean; fitIfChanged?: boolean }
   ): Promise<void> => {
-    const state = get();
-    const slot = state[side];
-    if (!slot.filePath) return;
-
-    const total = slot.frame?.totalFrames ?? 1;
-    const clampedIndex = clamp(Math.round(nextFrameIndex), 0, Math.max(0, total - 1));
-    const seq = ++frameLoadSeq[side];
-
-    set((s) => ({
-      [side]: { ...s[side], loading: true }
-    }));
-
-    const res = await activeServices.decodeImageFile(slot.filePath, slot.rawConfig, clampedIndex);
-    if (frameLoadSeq[side] !== seq) return;
-
-    if (!res.ok) {
-      if ('rawError' in res) {
-        set((s) => ({
-          [side]: { ...s[side], frame: null, rawError: res.rawError, loading: false }
-        }));
-      } else {
-        set((s) => ({
-          [side]: { ...s[side], loading: false },
-          toastMessage: { text: res.error, type: 'error' }
-        }));
-      }
-      return;
+    const slot = get()[side];
+    if (!slot.filePath) {
+      return inFlightFramePump[side] ?? Promise.resolve();
     }
 
-    const prevFrame = get()[side].frame;
-    const dimsChanged =
-      !prevFrame ||
-      prevFrame.width !== res.frame.width ||
-      prevFrame.height !== res.frame.height;
+    const currentFileSeq = fileLoadSeq[side];
+    const prevPending = pendingFrameRequest[side];
+    const mergedOptions =
+      prevPending && prevPending.fileSeq === currentFileSeq
+        ? {
+            resetMinMaxIfUnlocked:
+              Boolean(prevPending.options?.resetMinMaxIfUnlocked) ||
+              Boolean(options?.resetMinMaxIfUnlocked),
+            fitIfChanged:
+              Boolean(prevPending.options?.fitIfChanged) || Boolean(options?.fitIfChanged)
+          }
+        : options;
 
-    set((s) => {
-      const currentSlot = s[side];
-      const nextSlot: SideSlotState = {
-        ...currentSlot,
-        frame: res.frame,
-        rawError: null,
-        loading: false
-      };
+    pendingFrameRequest[side] = {
+      nextFrameIndex,
+      options: mergedOptions,
+      fileSeq: currentFileSeq
+    };
 
-      // Intra-file frame switch: preserve manual lock if locked; otherwise update auto
-      if (!currentSlot.minMax.isManualLocked || options?.resetMinMaxIfUnlocked) {
-        nextSlot.minMax = computeAutoMinMaxForSlot(nextSlot, s.minMaxScope);
-      }
+    if (inFlightFramePump[side]) {
+      return inFlightFramePump[side];
+    }
 
-      const nextState: AppState = {
-        ...s,
-        [side]: nextSlot
-      };
+    const hasPendingForCurrentFile = (): boolean => {
+      const next = pendingFrameRequest[side];
+      return next !== null && next.fileSeq === currentFileSeq;
+    };
 
-      const other = s[otherSideOf(side)];
-      if (!other.loading && isLinked16BitPair(nextState)) {
-        const leftLocked = nextState.left.minMax.isManualLocked;
-        const rightLocked = nextState.right.minMax.isManualLocked;
-        if (!leftLocked && !rightLocked && nextState.left.frame && nextState.right.frame) {
-          const union = computeUnionAutoMinMaxForSlots(
-            nextState.left,
-            nextState.right,
-            nextState.minMaxScope
+    let pump!: Promise<void>;
+    pump = (async () => {
+      try {
+        while (hasPendingForCurrentFile()) {
+          const req = pendingFrameRequest[side]!;
+          pendingFrameRequest[side] = null;
+
+          if (req.fileSeq !== fileLoadSeq[side]) {
+            break;
+          }
+
+          const currentSlot = get()[side];
+          if (!currentSlot.filePath) {
+            break;
+          }
+
+          const total = currentSlot.frame?.totalFrames ?? 1;
+          const clampedIndex = clamp(Math.round(req.nextFrameIndex), 0, Math.max(0, total - 1));
+          const seq = ++frameLoadSeq[side];
+          activeFrameTarget[side] = clampedIndex;
+
+          set((s) => ({
+            [side]: { ...s[side], loading: true }
+          }));
+
+          const res = await activeServices.decodeImageFile(
+            currentSlot.filePath,
+            currentSlot.rawConfig,
+            clampedIndex
           );
-          nextState.left = { ...nextState.left, minMax: union };
-          nextState.right = { ...nextState.right, minMax: union };
+
+          if (req.fileSeq !== fileLoadSeq[side] || frameLoadSeq[side] !== seq) {
+            break;
+          }
+
+          const hasMorePending = hasPendingForCurrentFile();
+
+          if (!res.ok) {
+            if ('rawError' in res) {
+              set((s) => ({
+                [side]: {
+                  ...s[side],
+                  frame: null,
+                  rawError: res.rawError,
+                  loading: hasMorePending
+                }
+              }));
+            } else {
+              set((s) => ({
+                [side]: { ...s[side], loading: hasMorePending },
+                toastMessage: { text: res.error, type: 'error' }
+              }));
+            }
+            continue;
+          }
+
+          const prevFrame = get()[side].frame;
+          const dimsChanged =
+            !prevFrame ||
+            prevFrame.width !== res.frame.width ||
+            prevFrame.height !== res.frame.height;
+
+          set((s) => {
+            const latestSlot = s[side];
+            const nextSlot: SideSlotState = {
+              ...latestSlot,
+              frame: res.frame,
+              rawError: null,
+              loading: hasMorePending
+            };
+
+            // Intra-file frame switch: preserve manual lock if locked; otherwise update auto
+            if (!latestSlot.minMax.isManualLocked || req.options?.resetMinMaxIfUnlocked) {
+              nextSlot.minMax = computeAutoMinMaxForSlot(nextSlot, s.minMaxScope);
+            }
+
+            const nextState: AppState = {
+              ...s,
+              [side]: nextSlot
+            };
+
+            const other = s[otherSideOf(side)];
+            if (!other.loading && isLinkedDynamicPair(nextState)) {
+              const leftLocked = nextState.left.minMax.isManualLocked;
+              const rightLocked = nextState.right.minMax.isManualLocked;
+              if (!leftLocked && !rightLocked && nextState.left.frame && nextState.right.frame) {
+                const union = computeUnionAutoMinMaxForSlots(
+                  nextState.left,
+                  nextState.right,
+                  nextState.minMaxScope
+                );
+                nextState.left = { ...nextState.left, minMax: union };
+                nextState.right = { ...nextState.right, minMax: union };
+              }
+            }
+
+            if (req.options?.fitIfChanged && dimsChanged) {
+              nextState.viewport = computeFitViewport(nextState);
+            }
+
+            return nextState;
+          });
+        }
+      } finally {
+        if (inFlightFramePump[side] === pump) {
+          activeFrameTarget[side] = null;
+          inFlightFramePump[side] = null;
         }
       }
+    })();
 
-      if (options?.fitIfChanged && dimsChanged) {
-        nextState.viewport = computeFitViewport(nextState);
-      }
-
-      return nextState;
-    });
+    inFlightFramePump[side] = pump;
+    return pump;
   };
 
   return {
@@ -692,7 +893,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     setViewMode: (mode) => {
       set((s) => {
         const nextState: AppState = { ...s, viewMode: mode };
-        if (isLinked16BitPair(nextState) && nextState.left.frame && nextState.right.frame) {
+        if (isLinkedDynamicPair(nextState) && nextState.left.frame && nextState.right.frame) {
           if (!nextState.left.minMax.isManualLocked && !nextState.right.minMax.isManualLocked) {
             const union = computeUnionAutoMinMaxForSlots(
               nextState.left,
@@ -775,7 +976,12 @@ export const useAppStore = create<AppStore>((set, get) => {
       set((s) => {
         const nextLink = !s.linkMinMax;
         const nextState: AppState = { ...s, linkMinMax: nextLink };
-        if (nextLink && isLinked16BitPair(nextState) && nextState.left.frame && nextState.right.frame) {
+        if (
+          nextLink &&
+          isLinkedDynamicPair(nextState) &&
+          nextState.left.frame &&
+          nextState.right.frame
+        ) {
           if (!nextState.left.minMax.isManualLocked && !nextState.right.minMax.isManualLocked) {
             const union = computeUnionAutoMinMaxForSlots(
               nextState.left,
@@ -800,11 +1006,11 @@ export const useAppStore = create<AppStore>((set, get) => {
           ...s,
           minMaxScope,
           left:
-            s.left.frame?.bitDepth === 16
+            isDynamicRangeFrame(s.left.frame) && !s.left.frame?.isVideo
               ? { ...s.left, minMax: { ...s.left.minMax, isManualLocked: false } }
               : s.left,
           right:
-            s.right.frame?.bitDepth === 16
+            isDynamicRangeFrame(s.right.frame) && !s.right.frame?.isVideo
               ? { ...s.right, minMax: { ...s.right.minMax, isManualLocked: false } }
               : s.right
         };
@@ -909,6 +1115,9 @@ export const useAppStore = create<AppStore>((set, get) => {
     loadFileOnSide: async (side, filePath, options) => {
       const seq = ++fileLoadSeq[side];
       frameLoadSeq[side]++; // invalidate any in-flight frame loads for this side
+      pendingFrameRequest[side] = null;
+      activeFrameTarget[side] = null;
+      inFlightFramePump[side] = null;
       cancelScanForSide(side);
 
       const state = get();
@@ -924,8 +1133,14 @@ export const useAppStore = create<AppStore>((set, get) => {
         nextRawConfig = inferred.config;
       }
 
+      const initialFrameIndex =
+        state.pinFrameOffset && state.viewMode === 'compare' && side === 'right'
+          ? Math.max(0, state.frameOffset)
+          : 0;
+
       // Reset manual Min/Max lock and global scan cache on cross-file switch
       set((s) => ({
+        ...(s.pinFrameOffset ? { syncFrameCursor: 0 } : { frameOffset: 0, syncFrameCursor: 0 }),
         [side]: {
           ...s[side],
           filePath,
@@ -956,7 +1171,11 @@ export const useAppStore = create<AppStore>((set, get) => {
         }
       }
 
-      const decodeResult = await activeServices.decodeImageFile(filePath, nextRawConfig, 0);
+      const decodeResult = await activeServices.decodeImageFile(
+        filePath,
+        nextRawConfig,
+        initialFrameIndex
+      );
       if (fileLoadSeq[side] !== seq) return;
 
       if (!decodeResult.ok) {
@@ -996,11 +1215,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           rawConfig: nextRawConfig,
           dirFiles,
           currentFileIndex,
-          minMax: computeAutoMinMaxFromBounds(
-            decodeResult.frame.bitDepth,
-            decodeResult.frame.actualMin,
-            decodeResult.frame.actualMax
-          ),
+          minMax: computeAutoMinMaxFromFrame(decodeResult.frame),
           loading: false
         };
 
@@ -1010,14 +1225,28 @@ export const useAppStore = create<AppStore>((set, get) => {
         };
 
         const other = s[otherSideOf(side)];
-        if (!other.loading && isLinked16BitPair(nextState) && nextState.left.frame && nextState.right.frame) {
-          const union = computeUnionAutoMinMaxForSlots(
-            nextState.left,
-            nextState.right,
-            nextState.minMaxScope
-          );
-          nextState.left = { ...nextState.left, minMax: union, loading: false };
-          nextState.right = { ...nextState.right, minMax: union, loading: false };
+        if (!other.loading && isLinkedDynamicPair(nextState) && nextState.left.frame && nextState.right.frame) {
+          const leftLocked = nextState.left.minMax.isManualLocked;
+          const rightLocked = nextState.right.minMax.isManualLocked;
+          if (!leftLocked && !rightLocked) {
+            const union = computeUnionAutoMinMaxForSlots(
+              nextState.left,
+              nextState.right,
+              nextState.minMaxScope
+            );
+            nextState.left = { ...nextState.left, minMax: union, loading: false };
+            nextState.right = { ...nextState.right, minMax: union, loading: false };
+          } else if (nextSlot.minMax.isManualLocked) {
+            nextState[otherSideOf(side)] = {
+              ...nextState[otherSideOf(side)],
+              minMax: { ...nextSlot.minMax }
+            };
+          } else {
+            nextState[side] = {
+              ...nextSlot,
+              minMax: { ...other.minMax }
+            };
+          }
         }
 
         if (!options?.skipFit) {
@@ -1029,11 +1258,93 @@ export const useAppStore = create<AppStore>((set, get) => {
 
       if (
         get().minMaxScope === 'sequence' &&
-        decodeResult.frame.bitDepth === 16 &&
+        isDynamicRangeFrame(decodeResult.frame) &&
         decodeResult.frame.totalFrames > 1
       ) {
         void ensureGlobalScanForSide(side);
       }
+    },
+
+    setSyncFrameCursor: async (cursor) => {
+      const state = get();
+      const leftFrame = state.left.frame;
+      const rightFrame = state.right.frame;
+      if (!leftFrame || !rightFrame) return;
+
+      const targets = computeSyncedFrameTargets(
+        leftFrame.totalFrames,
+        rightFrame.totalFrames,
+        cursor,
+        state.frameOffset
+      );
+
+      set({ syncFrameCursor: targets.clampedCursor });
+
+      const effectiveLeft =
+        pendingFrameRequest.left?.nextFrameIndex ?? activeFrameTarget.left ?? leftFrame.frameIndex;
+      const effectiveRight =
+        pendingFrameRequest.right?.nextFrameIndex ??
+        activeFrameTarget.right ??
+        rightFrame.frameIndex;
+
+      const tasks: Array<Promise<void>> = [];
+      if (targets.leftIndex !== effectiveLeft) {
+        tasks.push(loadSingleFrameOnSide('left', targets.leftIndex));
+      }
+      if (targets.rightIndex !== effectiveRight) {
+        tasks.push(loadSingleFrameOnSide('right', targets.rightIndex));
+      }
+      await Promise.all(tasks);
+    },
+
+    setFrameOffset: async (nextOffset) => {
+      const normalized = Number.isFinite(nextOffset) ? Math.trunc(nextOffset) : 0;
+      const state = get();
+      const leftFrame = state.left.frame;
+      const rightFrame = state.right.frame;
+
+      if (
+        state.viewMode !== 'compare' ||
+        !leftFrame ||
+        !rightFrame ||
+        leftFrame.totalFrames <= 1 ||
+        rightFrame.totalFrames <= 1
+      ) {
+        set({ frameOffset: normalized });
+        return;
+      }
+
+      const targets = computeSyncedFrameTargets(
+        leftFrame.totalFrames,
+        rightFrame.totalFrames,
+        state.syncFrameCursor,
+        normalized
+      );
+
+      set({
+        frameOffset: normalized,
+        syncFrameCursor: targets.clampedCursor
+      });
+
+      const effectiveLeft =
+        pendingFrameRequest.left?.nextFrameIndex ?? activeFrameTarget.left ?? leftFrame.frameIndex;
+      const effectiveRight =
+        pendingFrameRequest.right?.nextFrameIndex ??
+        activeFrameTarget.right ??
+        rightFrame.frameIndex;
+
+      const tasks: Array<Promise<void>> = [];
+      if (targets.leftIndex !== effectiveLeft) {
+        tasks.push(loadSingleFrameOnSide('left', targets.leftIndex));
+      }
+      if (targets.rightIndex !== effectiveRight) {
+        tasks.push(loadSingleFrameOnSide('right', targets.rightIndex));
+      }
+      await Promise.all(tasks);
+    },
+
+    togglePinFrameOffset: () => {
+      set((s) => ({ pinFrameOffset: !s.pinFrameOffset }));
     },
 
     setFrameIndex: async (side, nextFrameIndex) => {
@@ -1042,31 +1353,30 @@ export const useAppStore = create<AppStore>((set, get) => {
       const rightMulti = Boolean(state.right.frame && state.right.frame.totalFrames > 1);
 
       if (state.viewMode === 'compare' && leftMulti && rightMulti) {
-        const leftTarget = clamp(Math.round(nextFrameIndex), 0, state.left.frame!.totalFrames - 1);
-        const rightTarget = clamp(Math.round(nextFrameIndex), 0, state.right.frame!.totalFrames - 1);
-        const tasks: Array<Promise<void>> = [];
-        if (leftTarget !== state.left.frame!.frameIndex) {
-          tasks.push(loadSingleFrameOnSide('left', leftTarget));
-        }
-        if (rightTarget !== state.right.frame!.frameIndex) {
-          tasks.push(loadSingleFrameOnSide('right', rightTarget));
-        }
-        await Promise.all(tasks);
+        const cursor = side === 'left' ? nextFrameIndex : nextFrameIndex - state.frameOffset;
+        await get().setSyncFrameCursor(cursor);
         return;
       }
 
       const slot = state[side];
       if (!slot.frame) return;
       const target = clamp(Math.round(nextFrameIndex), 0, slot.frame.totalFrames - 1);
-      if (target === slot.frame.frameIndex) return;
+      const effectiveCurrent =
+        pendingFrameRequest[side]?.nextFrameIndex ??
+        activeFrameTarget[side] ??
+        slot.frame.frameIndex;
+      if (target === effectiveCurrent) return;
       await loadSingleFrameOnSide(side, target);
     },
 
     applyRawConfig: async (side, config) => {
       const state = get();
       const slot = state[side];
-      const prevBitDepth = slot.frame?.bitDepth;
-      const bitDepthChanged = prevBitDepth !== undefined && prevBitDepth !== config.bitDepth;
+      const prevSampleType = slot.frame
+        ? getFrameSampleType(slot.frame)
+        : resolveSampleType(slot.rawConfig);
+      const nextSampleType = resolveSampleType(config);
+      const sampleTypeChanged = prevSampleType !== null && prevSampleType !== nextSampleType;
       const prevScanKey = slot.filePath ? buildRawScanKey(slot.filePath, slot.rawConfig) : null;
       const nextScanKey = slot.filePath ? buildRawScanKey(slot.filePath, config) : null;
       const scanKeyChanged = prevScanKey !== nextScanKey;
@@ -1092,8 +1402,8 @@ export const useAppStore = create<AppStore>((set, get) => {
         fitIfChanged: true
       });
 
-      if (bitDepthChanged) {
-        // Bit depth changed: force auto minMax for the new bit depth
+      if (sampleTypeChanged) {
+        // Sample type / bit depth changed: force auto minMax for the new type
         set((s) => {
           const updatedSlot = s[side];
           if (!updatedSlot.frame) return s;
@@ -1104,7 +1414,7 @@ export const useAppStore = create<AppStore>((set, get) => {
               minMax: computeAutoMinMaxForSlot(updatedSlot, s.minMaxScope)
             }
           };
-          if (isLinked16BitPair(nextState) && nextState.left.frame && nextState.right.frame) {
+          if (isLinkedDynamicPair(nextState) && nextState.left.frame && nextState.right.frame) {
             const union = computeUnionAutoMinMaxForSlots(
               nextState.left,
               nextState.right,
@@ -1120,7 +1430,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       const refreshed = get()[side];
       if (
         get().minMaxScope === 'sequence' &&
-        refreshed.frame?.bitDepth === 16 &&
+        isDynamicRangeFrame(refreshed.frame) &&
+        refreshed.frame &&
         refreshed.frame.totalFrames > 1
       ) {
         void ensureGlobalScanForSide(side);
@@ -1128,23 +1439,40 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     setMinMax: (side, min, max) => {
+      if (!Number.isFinite(min) || !Number.isFinite(max)) return;
       set((s) => {
         const slot = s[side];
-        const clampedMin = clamp(Math.round(min), 0, 65535);
-        const clampedMax = clamp(Math.round(max), clampedMin, 65535);
-        const ceiling = Math.max(
-          slot.minMax.sliderCeiling,
-          chooseCeiling(clampedMax)
-        ) as SliderCeiling;
+        const linked = isLinkedDynamicPair(s);
+        const targetIsFloat = linked
+          ? isFloatFrame(s.left.frame) && isFloatFrame(s.right.frame)
+          : isFloatFrame(slot.frame);
 
-        const nextWindow: MinMaxWindow = {
-          min: clampedMin,
-          max: clampedMax,
-          sliderCeiling: ceiling,
-          isManualLocked: true
-        };
+        let nextWindow: MinMaxWindow;
+        if (targetIsFloat) {
+          const safeMin = min;
+          const safeMax = Math.max(safeMin, max);
+          nextWindow = {
+            min: safeMin,
+            max: safeMax,
+            sliderCeiling: slot.minMax.sliderCeiling,
+            isManualLocked: true
+          };
+        } else {
+          const clampedMin = clamp(Math.round(min), 0, 65535);
+          const clampedMax = clamp(Math.round(max), clampedMin, 65535);
+          const ceiling = Math.max(
+            slot.minMax.sliderCeiling,
+            chooseCeiling(clampedMax)
+          ) as SliderCeiling;
+          nextWindow = {
+            min: clampedMin,
+            max: clampedMax,
+            sliderCeiling: ceiling,
+            isManualLocked: true
+          };
+        }
 
-        if (isLinked16BitPair(s)) {
+        if (linked) {
           return {
             left: { ...s.left, minMax: { ...nextWindow } },
             right: { ...s.right, minMax: { ...nextWindow } }
@@ -1172,7 +1500,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           isManualLocked: true
         };
 
-        if (isLinked16BitPair(s)) {
+        if (isLinkedDynamicPair(s)) {
           return {
             left: { ...s.left, minMax: { ...nextWindow } },
             right: { ...s.right, minMax: { ...nextWindow } }
@@ -1190,7 +1518,7 @@ export const useAppStore = create<AppStore>((set, get) => {
 
     resetAutoMinMax: (side) => {
       set((s) => {
-        if (isLinked16BitPair(s) && s.left.frame && s.right.frame) {
+        if (isLinkedDynamicPair(s) && s.left.frame && s.right.frame) {
           const union = computeUnionAutoMinMaxForSlots(s.left, s.right, s.minMaxScope);
           return {
             left: { ...s.left, minMax: union },
@@ -1203,9 +1531,16 @@ export const useAppStore = create<AppStore>((set, get) => {
         for (const target of sidesToReset) {
           const slot = s[target];
           if (slot.frame) {
+            const sampleType = getFrameSampleType(slot.frame) ?? 'uint8';
             nextState[target] = {
               ...slot,
-              minMax: computeAutoMinMaxForSlot(slot, s.minMaxScope)
+              minMax: slot.frame.isVideo
+                ? computeAutoMinMaxFromSampleType(
+                    sampleType,
+                    slot.frame.actualMin,
+                    slot.frame.actualMax
+                  )
+                : computeAutoMinMaxForSlot(slot, s.minMaxScope)
             };
           }
         }
@@ -1275,6 +1610,14 @@ export const useAppStore = create<AppStore>((set, get) => {
 
     stepFramesOrFiles: async (delta) => {
       const state = get();
+      const leftMulti = Boolean(state.left.frame && state.left.frame.totalFrames > 1);
+      const rightMulti = Boolean(state.right.frame && state.right.frame.totalFrames > 1);
+
+      if (state.viewMode === 'compare' && leftMulti && rightMulti) {
+        await get().setSyncFrameCursor(state.syncFrameCursor + delta);
+        return;
+      }
+
       const displayedSides: Side[] = state.viewMode === 'single' ? ['left'] : ['left', 'right'];
       const multiFrameSides = displayedSides.filter((side) => {
         const f = state[side].frame;
@@ -1375,6 +1718,12 @@ export const useAppStore = create<AppStore>((set, get) => {
       fileLoadSeq.right++;
       frameLoadSeq.left++;
       frameLoadSeq.right++;
+      pendingFrameRequest.left = null;
+      pendingFrameRequest.right = null;
+      activeFrameTarget.left = null;
+      activeFrameTarget.right = null;
+      inFlightFramePump.left = null;
+      inFlightFramePump.right = null;
       cancelScanForSide('left');
       cancelScanForSide('right');
       set(createInitialState());

@@ -3,6 +3,7 @@ import type {
   DecodedImageFrame,
   InterpolationMethod,
   ResolvedTheme,
+  SampleType,
   ViewMode
 } from '../../shared/types';
 import { FRAGMENT_SHADER_SOURCE, VERTEX_SHADER_SOURCE } from './shaders';
@@ -36,6 +37,8 @@ interface CachedSlotTexture {
   width: number;
   height: number;
   channels: 1 | 3 | 4;
+  isFloat: boolean;
+  sampleType?: SampleType;
 }
 
 interface CachedSlotFbo {
@@ -58,11 +61,20 @@ interface UniformLocations {
   min: WebGLUniformLocation | null;
   max: WebGLUniformLocation | null;
   bitDepth: WebGLUniformLocation | null;
+  isFloat: WebGLUniformLocation | null;
   isGray: WebGLUniformLocation | null;
   hasAlpha: WebGLUniformLocation | null;
   rawPassthrough: WebGLUniformLocation | null;
   footprint: WebGLUniformLocation | null;
   isLightTheme: WebGLUniformLocation | null;
+}
+
+function isFloatFrame(frame: DecodedImageFrame): boolean {
+  return (
+    frame.sampleType === 'float16' ||
+    frame.sampleType === 'float32' ||
+    frame.data instanceof Float32Array
+  );
 }
 
 function methodToInt(method: InterpolationMethod): number {
@@ -204,6 +216,7 @@ export class WebGL2ImageRenderer {
       min: gl.getUniformLocation(program, 'u_min'),
       max: gl.getUniformLocation(program, 'u_max'),
       bitDepth: gl.getUniformLocation(program, 'u_bitDepth'),
+      isFloat: gl.getUniformLocation(program, 'u_isFloat'),
       isGray: gl.getUniformLocation(program, 'u_isGray'),
       hasAlpha: gl.getUniformLocation(program, 'u_hasAlpha'),
       rawPassthrough: gl.getUniformLocation(program, 'u_rawPassthrough'),
@@ -273,13 +286,16 @@ export class WebGL2ImageRenderer {
     const gl = this.gl;
     if (!gl) return null;
 
+    const isFloat = isFloatFrame(frame);
     const cached = this.slotTextures[slot];
     if (
       cached &&
       cached.frame === frame &&
       cached.width === frame.width &&
       cached.height === frame.height &&
-      cached.channels === frame.channels
+      cached.channels === frame.channels &&
+      cached.isFloat === isFloat &&
+      cached.sampleType === frame.sampleType
     ) {
       return cached.texture;
     }
@@ -295,14 +311,21 @@ export class WebGL2ImageRenderer {
     let format: number;
 
     if (channels === 1) {
-      floatData = new Float32Array(pixelCount);
-      for (let i = 0; i < pixelCount; i++) {
-        floatData[i] = data[i];
+      if (data instanceof Float32Array) {
+        floatData =
+          data.byteOffset === 0 && data.length === pixelCount
+            ? data
+            : new Float32Array(data.subarray(0, pixelCount));
+      } else {
+        floatData = new Float32Array(pixelCount);
+        for (let i = 0; i < pixelCount; i++) {
+          floatData[i] = data[i];
+        }
       }
       internalFormat = gl.R32F;
       format = gl.RED;
     } else if (channels === 3) {
-      const defaultAlpha = bitDepth === 16 ? 65535 : 255;
+      const defaultAlpha = isFloat ? 1.0 : bitDepth === 16 ? 65535 : 255;
       floatData = new Float32Array(pixelCount * 4);
       for (let i = 0, j = 0; i < pixelCount; i++, j += 3) {
         const outIdx = i * 4;
@@ -336,7 +359,9 @@ export class WebGL2ImageRenderer {
       frame,
       width,
       height,
-      channels
+      channels,
+      isFloat,
+      sampleType: frame.sampleType
     };
 
     return texture;
@@ -422,6 +447,7 @@ export class WebGL2ImageRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sourceTex);
 
+    const isFloat = isFloatFrame(frame);
     const u = this.uniforms;
     gl.uniform1i(u.tex, 0);
     gl.uniform2f(u.viewportSize, targetW, targetH);
@@ -430,9 +456,22 @@ export class WebGL2ImageRenderer {
     gl.uniform1f(u.zoom, 1.0);
     gl.uniform2f(u.pan, 0.0, 0.0);
     gl.uniform1i(u.method, methodToInt(method));
-    gl.uniform1f(u.min, 0.0);
-    gl.uniform1f(u.max, frame.bitDepth === 16 ? 65535.0 : 255.0);
+    gl.uniform1f(
+      u.min,
+      isFloat ? (Number.isFinite(frame.actualMin) ? frame.actualMin : 0) : 0.0
+    );
+    gl.uniform1f(
+      u.max,
+      isFloat
+        ? Number.isFinite(frame.actualMax)
+          ? frame.actualMax
+          : 1
+        : frame.bitDepth === 16
+          ? 65535.0
+          : 255.0
+    );
     gl.uniform1i(u.bitDepth, frame.bitDepth);
+    gl.uniform1i(u.isFloat, isFloat ? 1 : 0);
     gl.uniform1i(u.isGray, frame.channels === 1 ? 1 : 0);
     gl.uniform1i(u.hasAlpha, frame.channels === 4 ? 1 : 0);
     gl.uniform1i(u.rawPassthrough, 1);
@@ -510,6 +549,7 @@ export class WebGL2ImageRenderer {
     gl.bindTexture(gl.TEXTURE_2D, stage.texture);
 
     const zoom = Math.max(scene.viewport.zoom, 1e-4);
+    const isFloat = isFloatFrame(frame);
     const u = this.uniforms;
     gl.uniform1i(u.tex, 0);
     gl.uniform2f(u.viewportSize, viewportCssW, viewportCssH);
@@ -521,6 +561,7 @@ export class WebGL2ImageRenderer {
     gl.uniform1f(u.min, slotInput.min);
     gl.uniform1f(u.max, slotInput.max);
     gl.uniform1i(u.bitDepth, frame.bitDepth);
+    gl.uniform1i(u.isFloat, isFloat ? 1 : 0);
     gl.uniform1i(u.isGray, frame.channels === 1 ? 1 : 0);
     gl.uniform1i(u.hasAlpha, frame.channels === 4 ? 1 : 0);
     gl.uniform1i(u.rawPassthrough, 0);

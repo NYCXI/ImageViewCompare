@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DecodedImageFrame } from '../src/shared/types';
+import type { DecodedImageFrame, SampleType } from '../src/shared/types';
 import {
   sampleExactPixel,
   sampleImageInterpolated
@@ -72,6 +72,49 @@ function makeFrame16(
     colorModel,
     bitDepth: 16,
     data: new Uint16Array(values),
+    actualMin,
+    actualMax,
+    frameIndex: 0,
+    totalFrames: 1
+  };
+}
+
+function makeFrameFloat(
+  width: number,
+  height: number,
+  channels: 1 | 3 | 4,
+  values: number[],
+  sampleType: Extract<SampleType, 'float16' | 'float32'> = 'float32'
+): DecodedImageFrame {
+  const colorModel = channels === 1 ? 'gray' : channels === 3 ? 'rgb' : 'rgba';
+  let actualMin = Infinity;
+  let actualMax = -Infinity;
+  for (let i = 0; i < width * height; i++) {
+    const colorCount = channels === 4 ? 3 : channels;
+    for (let c = 0; c < colorCount; c++) {
+      const v = values[i * channels + c];
+      if (Number.isFinite(v)) {
+        if (v < actualMin) actualMin = v;
+        if (v > actualMax) actualMax = v;
+      }
+    }
+  }
+  if (!Number.isFinite(actualMin)) {
+    actualMin = 0;
+    actualMax = 1;
+  }
+  return {
+    filePath: `/test/${sampleType}.raw`,
+    fileName: `${sampleType}.raw`,
+    format: 'raw',
+    isRaw: true,
+    width,
+    height,
+    channels,
+    colorModel,
+    bitDepth: sampleType === 'float16' ? 16 : 32,
+    sampleType,
+    data: new Float32Array(values),
     actualMin,
     actualMax,
     frameIndex: 0,
@@ -408,5 +451,107 @@ describe('computeTargetSize & inspectPixelAtClientOffset', () => {
 
     expect(res!.diffLuma).toBeCloseTo(-500, 6);
     expect(res!.diffValues).toEqual([-500, -500, -500]);
+  });
+});
+
+describe('Float32Array float frames (float32 & float16)', () => {
+  it('preserves negative range [-1.0, 1.0] and unclamped bicubic overshoot including HDR > 65535', () => {
+    const negFrame = makeFrameFloat(2, 2, 1, [-1.0, -0.25, 0.5, 1.0]);
+
+    expect(sampleExactPixel(negFrame, 0, 0)).toEqual({ values: [-1.0], luma: -1.0 });
+    expect(sampleImageInterpolated(negFrame, 0.25, 0.25, 'nearest')[0]).toBe(-1.0);
+    expect(sampleImageInterpolated(negFrame, 0.5, 0.5, 'bilinear')[0]).toBeCloseTo(
+      (-1.0 + -0.25 + 0.5 + 1.0) / 4,
+      6
+    );
+    expect(sampleImageInterpolated(negFrame, 0.5, 0.5, 'box', { fw: 2, fh: 2 })[0]).toBeCloseTo(
+      (-1.0 + -0.25 + 0.5 + 1.0) / 4,
+      6
+    );
+
+    // Sharp step in [-1.0, 1.0]: bicubic must allow negative values and negative overshoot below -1.0
+    const negStep = makeFrameFloat(6, 1, 1, [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0]);
+    const negUnder = sampleImageInterpolated(negStep, (0.5 + 0.5) / 6, 0.5, 'bicubic')[0];
+    expect(negUnder).toBeCloseTo(-1.125, 6);
+    expect(negUnder).toBeLessThan(-1.0);
+
+    // Sub-zero overshoot from [0, 1] step must not be clamped to 0 for floats
+    const zeroOneStep = makeFrameFloat(6, 1, 1, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    const subZero = sampleImageInterpolated(zeroOneStep, (0.5 + 0.5) / 6, 0.5, 'bicubic')[0];
+    expect(subZero).toBeCloseTo(-0.0625, 6);
+    expect(subZero).toBeLessThan(0.0);
+
+    // HDR values > 65535: bicubic must NOT clamp to 65535
+    const hdrStep = makeFrameFloat(6, 1, 1, [0, 0, 100000, 100000, 0, 0]);
+    const hdrOver = sampleImageInterpolated(hdrStep, (2.5 + 0.5) / 6, 0.5, 'bicubic')[0];
+    expect(hdrOver).toBeGreaterThan(100000);
+  });
+
+  it('interpolates sub-unit range [0.0, 1.0] cleanly and reports float metadata in pixelInspector', () => {
+    const left = makeFrameFloat(2, 2, 1, [0.1, 0.3, 0.5, 0.7], 'float32');
+    const right = makeFrameFloat(
+      4,
+      4,
+      3,
+      Array.from({ length: 16 * 3 }, () => 0.25),
+      'float16'
+    );
+
+    const res = inspectPixelAtClientOffset({
+      offsetX: 195,
+      offsetY: 195,
+      canvasWidth: 400,
+      canvasHeight: 400,
+      viewMode: 'compare',
+      compareLayout: 'curtain',
+      curtainSplit: 0.5,
+      interpolation: 'bilinear',
+      zoom: 10,
+      panX: 0,
+      panY: 0,
+      leftFrame: left,
+      rightFrame: right
+    });
+
+    expect(res).not.toBeNull();
+    expect(res!.left!.bitDepth).toBe(32);
+    expect(res!.left!.sampleType).toBe('float32');
+    expect(res!.left!.nativeValues[0]).toBeCloseTo(0.1, 6);
+    expect(res!.left!.alignedValues[0]).toBeCloseTo(0.25, 6);
+
+    expect(res!.right!.bitDepth).toBe(16);
+    expect(res!.right!.sampleType).toBe('float16');
+    expect(res!.right!.alignedValues).toEqual([0.25, 0.25, 0.25]);
+    expect(res!.diffLuma).toBeCloseTo(0, 6);
+  });
+
+  it('returns exact NaN and Inf via sampleExactPixel and nearest, while sanitizing neighbors in bilinear/bicubic/box', () => {
+    // 2x2 grid where top-right is NaN, bottom-left is +Infinity, actualMin = -0.5
+    const frame = makeFrameFloat(2, 2, 1, [-0.5, Number.NaN, Number.POSITIVE_INFINITY, 0.5]);
+    expect(frame.actualMin).toBe(-0.5);
+
+    const exactNan = sampleExactPixel(frame, 1, 0);
+    expect(Number.isNaN(exactNan.values[0])).toBe(true);
+    expect(Number.isNaN(exactNan.luma)).toBe(true);
+
+    const exactInf = sampleExactPixel(frame, 0, 1);
+    expect(exactInf.values[0]).toBe(Number.POSITIVE_INFINITY);
+
+    const nearestNan = sampleImageInterpolated(frame, 0.75, 0.25, 'nearest');
+    expect(Number.isNaN(nearestNan[0])).toBe(true);
+
+    // Non-finite texels sanitize to actualMin (-0.5) under bilinear, bicubic, and box:
+    // sanitized 2x2 is [-0.5, -0.5, -0.5, 0.5], mean = (-0.5 - 0.5 - 0.5 + 0.5) / 4 = -0.25
+    const bilinearMid = sampleImageInterpolated(frame, 0.5, 0.5, 'bilinear')[0];
+    expect(Number.isFinite(bilinearMid)).toBe(true);
+    expect(bilinearMid).toBeCloseTo(-0.25, 6);
+
+    const boxMean = sampleImageInterpolated(frame, 0.5, 0.5, 'box', { fw: 2, fh: 2 })[0];
+    expect(Number.isFinite(boxMean)).toBe(true);
+    expect(boxMean).toBeCloseTo(-0.25, 6);
+
+    const bicubicMid = sampleImageInterpolated(frame, 0.5, 0.5, 'bicubic')[0];
+    expect(Number.isFinite(bicubicMid)).toBe(true);
+    expect(bicubicMid).toBeCloseTo(-0.25, 6);
   });
 });

@@ -9,8 +9,11 @@ import type {
   RawParseConfig
 } from '@shared/types';
 import {
+  buildRawScanKey,
   chooseCeiling,
+  computeSyncedFrameTargets,
   normalizeAutoRange,
+  normalizeFloatAutoRange,
   resetAppServices,
   setAppServices,
   useAppStore
@@ -651,5 +654,607 @@ describe('useAppStore state machine', () => {
     expect(scanMock).toHaveBeenCalledTimes(2);
     expect(useAppStore.getState().left.minMax.min).toBe(50);
     expect(useAppStore.getState().left.minMax.max).toBe(6000);
+  });
+
+  it('9. supports float16/float32 Auto Min/Max, unrounded float setMinMax, and distinct scan keys', async () => {
+    expect(normalizeFloatAutoRange(0, 0)).toEqual({ min: 0, max: 1 });
+    expect(normalizeFloatAutoRange(-2.5, -2.5)).toEqual({ min: -2.5, max: 0 });
+    expect(normalizeFloatAutoRange(0.75, 0.75)).toEqual({ min: 0, max: 0.75 });
+    expect(normalizeFloatAutoRange(-0.5, 1.25)).toEqual({ min: -0.5, max: 1.25 });
+
+    const fp16Path = '/flt/hdr_64x64_fp16.raw';
+    dirsByPath['/flt'] = { dirPath: '/flt', dirs: [], files: [makeEntry(fp16Path)] };
+
+    framesByKey[fp16Path] = makeFrame({
+      filePath: fp16Path,
+      fileName: 'hdr_64x64_fp16.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      sampleType: 'float16',
+      data: new Float32Array(64 * 64),
+      actualMin: -0.5,
+      actualMax: 1.25
+    });
+
+    await useAppStore.getState().loadFileOnSide('left', fp16Path);
+    expect(useAppStore.getState().left.minMax.min).toBe(-0.5);
+    expect(useAppStore.getState().left.minMax.max).toBe(1.25);
+    expect(useAppStore.getState().left.minMax.isManualLocked).toBe(false);
+
+    // Unrounded negative & fractional manual setMinMax
+    useAppStore.getState().setMinMax('left', -0.125, 0.875);
+    expect(useAppStore.getState().left.minMax.min).toBe(-0.125);
+    expect(useAppStore.getState().left.minMax.max).toBe(0.875);
+    expect(useAppStore.getState().left.minMax.isManualLocked).toBe(true);
+
+    // buildRawScanKey distinguishes uint16 vs float16
+    const uint16Key = buildRawScanKey(fp16Path, {
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      endian: 'le'
+    });
+    const fp16Key = buildRawScanKey(fp16Path, {
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      endian: 'le',
+      sampleType: 'float16'
+    });
+    expect(uint16Key).not.toBe(fp16Key);
+
+    // Switching sampleType from float16 to uint16 resets manual lock cleanly
+    framesByKey[fp16Path] = makeFrame({
+      filePath: fp16Path,
+      fileName: 'hdr_64x64_fp16.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      data: new Uint16Array(64 * 64),
+      actualMin: 100,
+      actualMax: 4000
+    });
+    await useAppStore.getState().applyRawConfig('left', {
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      endian: 'le'
+    });
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 100,
+      max: 4000,
+      sliderCeiling: 4095,
+      isManualLocked: false
+    });
+  });
+
+  it('10. links float16 + float32 pairs in compare mode but isolates uint16 + float32 pairs', async () => {
+    const fp16Path = '/cmp/a_64x64_fp16.raw';
+    const fp32Path = '/cmp/b_64x64_fp32.raw';
+    const u16Path = '/cmp/c_64x64_16bit.raw';
+    dirsByPath['/cmp'] = {
+      dirPath: '/cmp',
+      dirs: [],
+      files: [makeEntry(fp16Path), makeEntry(fp32Path), makeEntry(u16Path)]
+    };
+
+    framesByKey[fp16Path] = makeFrame({
+      filePath: fp16Path,
+      fileName: 'a_64x64_fp16.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      sampleType: 'float16',
+      data: new Float32Array(64 * 64),
+      actualMin: -0.5,
+      actualMax: 1.25
+    });
+    framesByKey[fp32Path] = makeFrame({
+      filePath: fp32Path,
+      fileName: 'b_64x64_fp32.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 64,
+      height: 64,
+      bitDepth: 32,
+      sampleType: 'float32',
+      data: new Float32Array(64 * 64),
+      actualMin: 0.1,
+      actualMax: 2.5
+    });
+    framesByKey[u16Path] = makeFrame({
+      filePath: u16Path,
+      fileName: 'c_64x64_16bit.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 64,
+      height: 64,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      data: new Uint16Array(64 * 64),
+      actualMin: 200,
+      actualMax: 50000
+    });
+
+    useAppStore.getState().setViewMode('compare');
+    await useAppStore.getState().loadFileOnSide('left', fp16Path);
+    await useAppStore.getState().loadFileOnSide('right', fp32Path);
+
+    // float16 + float32 linked union: [-0.5, 2.5]
+    expect(useAppStore.getState().left.minMax.min).toBe(-0.5);
+    expect(useAppStore.getState().left.minMax.max).toBe(2.5);
+    expect(useAppStore.getState().right.minMax.min).toBe(-0.5);
+    expect(useAppStore.getState().right.minMax.max).toBe(2.5);
+
+    // Manual edit propagates across linked float pair
+    useAppStore.getState().setMinMax('left', -0.25, 1.5);
+    expect(useAppStore.getState().right.minMax.min).toBe(-0.25);
+    expect(useAppStore.getState().right.minMax.max).toBe(1.5);
+
+    // Loading uint16 on left while right is float32 must NOT link or crush [0, 1] by [200, 50000]
+    await useAppStore.getState().loadFileOnSide('left', u16Path);
+    expect(useAppStore.getState().left.minMax.min).toBe(200);
+    expect(useAppStore.getState().left.minMax.max).toBe(50000);
+    expect(useAppStore.getState().right.minMax.min).toBe(-0.25);
+    expect(useAppStore.getState().right.minMax.max).toBe(1.5);
+
+    useAppStore.getState().setMinMax('right', 0, 1);
+    expect(useAppStore.getState().right.minMax.min).toBe(0);
+    expect(useAppStore.getState().right.minMax.max).toBe(1);
+    expect(useAppStore.getState().left.minMax.min).toBe(200);
+    expect(useAppStore.getState().left.minMax.max).toBe(50000);
+  });
+
+  it('11. runs global sequence Min/Max scan for multi-frame float RAW sequences', async () => {
+    const seqF32 = '/fseq/seq_32x32_fp32.raw';
+    dirsByPath['/fseq'] = { dirPath: '/fseq', dirs: [], files: [makeEntry(seqF32)] };
+
+    framesByKey[`${seqF32}#0`] = makeFrame({
+      filePath: seqF32,
+      fileName: 'seq_32x32_fp32.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 32,
+      height: 32,
+      bitDepth: 32,
+      sampleType: 'float32',
+      data: new Float32Array(32 * 32),
+      actualMin: -0.2,
+      actualMax: 0.8,
+      frameIndex: 0,
+      totalFrames: 3
+    });
+    framesByKey[`${seqF32}#1`] = makeFrame({
+      filePath: seqF32,
+      fileName: 'seq_32x32_fp32.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 32,
+      height: 32,
+      bitDepth: 32,
+      sampleType: 'float32',
+      data: new Float32Array(32 * 32),
+      actualMin: 0.1,
+      actualMax: 1.4,
+      frameIndex: 1,
+      totalFrames: 3
+    });
+
+    scanMock.mockResolvedValueOnce({ ok: true, min: -1.75, max: 3.25, totalFrames: 3 });
+
+    await useAppStore.getState().loadFileOnSide('left', seqF32);
+    expect(useAppStore.getState().left.minMax.min).toBe(-0.2);
+    expect(useAppStore.getState().left.minMax.max).toBe(0.8);
+
+    useAppStore.getState().setMinMaxScope('sequence');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(scanMock).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().left.globalMinMax.status).toBe('ready');
+    expect(useAppStore.getState().left.minMax.min).toBe(-1.75);
+    expect(useAppStore.getState().left.minMax.max).toBe(3.25);
+
+    await useAppStore.getState().setFrameIndex('left', 1);
+    expect(useAppStore.getState().left.minMax.min).toBe(-1.75);
+    expect(useAppStore.getState().left.minMax.max).toBe(3.25);
+  });
+
+  it('12. aligns multi-frame sequences with frameOffset, avoids boundary phase drift, and supports pinFrameOffset across files', async () => {
+    // Pure helper verification
+    expect(computeSyncedFrameTargets(10, 10, 0, 5)).toEqual({
+      minCursor: -5,
+      maxCursor: 9,
+      clampedCursor: 0,
+      leftIndex: 0,
+      rightIndex: 5,
+      leftClamped: false,
+      rightClamped: false
+    });
+    expect(computeSyncedFrameTargets(10, 10, -5, 5)).toEqual({
+      minCursor: -5,
+      maxCursor: 9,
+      clampedCursor: -5,
+      leftIndex: 0,
+      rightIndex: 0,
+      leftClamped: true,
+      rightClamped: false
+    });
+    expect(computeSyncedFrameTargets(10, 10, 7, 5)).toEqual({
+      minCursor: -5,
+      maxCursor: 9,
+      clampedCursor: 7,
+      leftIndex: 7,
+      rightIndex: 9,
+      leftClamped: false,
+      rightClamped: true
+    });
+    expect(computeSyncedFrameTargets(10, 10, 0, -2)).toEqual({
+      minCursor: 0,
+      maxCursor: 11,
+      clampedCursor: 0,
+      leftIndex: 0,
+      rightIndex: 0,
+      leftClamped: false,
+      rightClamped: true
+    });
+
+    const left1 = '/alignL/seq1.yuv';
+    const left2 = '/alignL/seq2.yuv';
+    const right1 = '/alignR/seq1.yuv';
+    const right2 = '/alignR/seq2.yuv';
+
+    dirsByPath['/alignL'] = {
+      dirPath: '/alignL',
+      dirs: [],
+      files: [makeEntry(left1), makeEntry(left2)]
+    };
+    dirsByPath['/alignR'] = {
+      dirPath: '/alignR',
+      dirs: [],
+      files: [makeEntry(right1), makeEntry(right2)]
+    };
+
+    for (let i = 0; i < 10; i++) {
+      for (const p of [left1, left2, right1, right2]) {
+        framesByKey[`${p}#${i}`] = makeFrame({
+          filePath: p,
+          frameIndex: i,
+          totalFrames: 10
+        });
+      }
+    }
+
+    useAppStore.getState().setViewMode('compare');
+    await useAppStore.getState().loadFileOnSide('left', left1);
+    await useAppStore.getState().loadFileOnSide('right', right1);
+
+    // Set frameOffset = +5 while Left is at 0 => Right shifts immediately to 5
+    await useAppStore.getState().setFrameOffset(5);
+    expect(useAppStore.getState().frameOffset).toBe(5);
+    expect(useAppStore.getState().syncFrameCursor).toBe(0);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(5);
+
+    // Step forward past Right's end (cursor = 7 => Left=7, Right=9 clamped), then step back 3 (cursor = 4 => Left=4, Right=9, no drift!)
+    await useAppStore.getState().setSyncFrameCursor(7);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(7);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(9);
+
+    await useAppStore.getState().stepFramesOrFiles(-3);
+    expect(useAppStore.getState().syncFrameCursor).toBe(4);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(4);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(9);
+
+    await useAppStore.getState().stepFramesOrFiles(-1);
+    expect(useAppStore.getState().syncFrameCursor).toBe(3);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(3);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(8);
+
+    // Negative offset = -2: from cursor=3 => Left=3, Right=1; at cursor=0 => Left=0, Right=0 (clamped)
+    await useAppStore.getState().setFrameOffset(-2);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(3);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(1);
+
+    await useAppStore.getState().setSyncFrameCursor(0);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(0);
+
+    // Reverse mapping via setFrameIndex('right', 5) with offset=-2 => cursor = 5 - (-2) = 7 => Left=7, Right=5
+    await useAppStore.getState().setFrameIndex('right', 5);
+    expect(useAppStore.getState().syncFrameCursor).toBe(7);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(7);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(5);
+
+    // pinFrameOffset = false (default): stepFiles resets frameOffset to 0
+    await useAppStore.getState().stepFiles(1);
+    expect(useAppStore.getState().left.filePath).toBe(left2);
+    expect(useAppStore.getState().right.filePath).toBe(right2);
+    expect(useAppStore.getState().frameOffset).toBe(0);
+    expect(useAppStore.getState().syncFrameCursor).toBe(0);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(0);
+
+    // pinFrameOffset = true: keeps frameOffset across stepFiles and loads right at Math.max(0, offset)
+    await useAppStore.getState().setFrameOffset(4);
+    useAppStore.getState().togglePinFrameOffset();
+    expect(useAppStore.getState().pinFrameOffset).toBe(true);
+
+    await useAppStore.getState().stepFiles(-1);
+    expect(useAppStore.getState().left.filePath).toBe(left1);
+    expect(useAppStore.getState().right.filePath).toBe(right1);
+    expect(useAppStore.getState().frameOffset).toBe(4);
+    expect(useAppStore.getState().syncFrameCursor).toBe(0);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(4);
+  });
+
+  it('13. initializes 10-bit video to full-range [0, 65535] locked, skips RAW global scan, preserves range across frame stepping, and stretches on Auto', async () => {
+    const vid10L = '/vid/clip10_left.mp4';
+    const vid10R = '/vid/clip10_right.mkv';
+    dirsByPath['/vid'] = {
+      dirPath: '/vid',
+      dirs: [],
+      files: [makeEntry(vid10L), makeEntry(vid10R)]
+    };
+
+    framesByKey[`${vid10L}#0`] = makeFrame({
+      filePath: vid10L,
+      fileName: 'clip10_left.mp4',
+      format: 'mp4',
+      isRaw: false,
+      isVideo: true,
+      videoCodec: 'hevc',
+      videoFps: 24,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      channels: 3,
+      colorModel: 'rgb',
+      data: new Uint16Array(100 * 100 * 3),
+      actualMin: 4000,
+      actualMax: 42000,
+      frameIndex: 0,
+      totalFrames: 3
+    });
+    framesByKey[`${vid10L}#1`] = makeFrame({
+      filePath: vid10L,
+      fileName: 'clip10_left.mp4',
+      format: 'mp4',
+      isRaw: false,
+      isVideo: true,
+      videoCodec: 'hevc',
+      videoFps: 24,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      channels: 3,
+      colorModel: 'rgb',
+      data: new Uint16Array(100 * 100 * 3),
+      actualMin: 5000,
+      actualMax: 50000,
+      frameIndex: 1,
+      totalFrames: 3
+    });
+    framesByKey[`${vid10R}#0`] = makeFrame({
+      filePath: vid10R,
+      fileName: 'clip10_right.mkv',
+      format: 'mkv',
+      isRaw: false,
+      isVideo: true,
+      videoCodec: 'hevc',
+      videoFps: 24,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      channels: 3,
+      colorModel: 'rgb',
+      data: new Uint16Array(100 * 100 * 3),
+      actualMin: 3500,
+      actualMax: 39000,
+      frameIndex: 0,
+      totalFrames: 3
+    });
+
+    await useAppStore.getState().loadFileOnSide('left', vid10L);
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+    expect(scanMock).not.toHaveBeenCalled();
+
+    // Even if minMaxScope is switched to sequence, compressed video must never trigger RAW global scan
+    useAppStore.getState().setMinMaxScope('sequence');
+    await Promise.resolve();
+    expect(scanMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState().left.globalMinMax.status).toBe('idle');
+
+    // Frame stepping preserves nominal [0, 65535] full-range lock (no auto-contrast flicker)
+    await useAppStore.getState().setFrameIndex('left', 1);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(1);
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+
+    // Explicit Auto button stretches to current frame [actualMin, actualMax]
+    useAppStore.getState().resetAutoMinMax('left');
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 5000,
+      max: 50000,
+      sliderCeiling: 65535,
+      isManualLocked: false
+    });
+    expect(scanMock).not.toHaveBeenCalled();
+
+    // Compare mode with two 10-bit videos keeps [0, 65535] locked and links slider edits
+    useAppStore.getState().setViewMode('compare');
+    await useAppStore.getState().loadFileOnSide('right', vid10R);
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+    expect(useAppStore.getState().right.minMax).toEqual({
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+
+    useAppStore.getState().setMinMax('left', 1000, 30000);
+    expect(useAppStore.getState().right.minMax.min).toBe(1000);
+    expect(useAppStore.getState().right.minMax.max).toBe(30000);
+  });
+
+  it('14. coalesces rapid concurrent frame scrubbing requests and skips intermediate frames', async () => {
+    const scrubPath = '/vid/scrub.mp4';
+    dirsByPath['/vid'] = { dirPath: '/vid', dirs: [], files: [makeEntry(scrubPath)] };
+
+    for (let i = 0; i < 10; i++) {
+      framesByKey[`${scrubPath}#${i}`] = makeFrame({
+        filePath: scrubPath,
+        fileName: 'scrub.mp4',
+        format: 'mp4',
+        isRaw: false,
+        isVideo: true,
+        videoCodec: 'h264',
+        videoFps: 30,
+        bitDepth: 8,
+        sampleType: 'uint8',
+        channels: 3,
+        colorModel: 'rgb',
+        data: new Uint8Array(100 * 100 * 3),
+        actualMin: 0,
+        actualMax: 255,
+        frameIndex: i,
+        totalFrames: 10
+      });
+    }
+
+    await useAppStore.getState().loadFileOnSide('left', scrubPath);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+
+    const requestedFrames: number[] = [];
+    const resolvers = new Map<number, () => void>();
+
+    setAppServices({
+      decodeImageFile: vi.fn((filePath: string, _rawConfig: RawParseConfig, frameIndex = 0) => {
+        requestedFrames.push(frameIndex);
+        return new Promise((resolve) => {
+          resolvers.set(frameIndex, () => {
+            const frame = framesByKey[`${filePath}#${frameIndex}`];
+            resolve({ ok: true as const, frame });
+          });
+        });
+      })
+    });
+
+    const p1 = useAppStore.getState().setFrameIndex('left', 1);
+    const p2 = useAppStore.getState().setFrameIndex('left', 2);
+    const p3 = useAppStore.getState().setFrameIndex('left', 3);
+    const p4 = useAppStore.getState().setFrameIndex('left', 4);
+    const p5 = useAppStore.getState().setFrameIndex('left', 5);
+
+    // Only frame 1 should be in-flight while 2..5 coalesce into pendingFrameRequest
+    expect(requestedFrames).toEqual([1]);
+    expect(useAppStore.getState().left.loading).toBe(true);
+
+    // Complete frame 1; pump should skip 2, 3, 4 and immediately decode frame 5
+    resolvers.get(1)!();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(requestedFrames).toEqual([1, 5]);
+    expect(useAppStore.getState().left.loading).toBe(true);
+
+    resolvers.get(5)!();
+    await Promise.all([p1, p2, p3, p4, p5]);
+
+    expect(requestedFrames).toEqual([1, 5]);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(5);
+    expect(useAppStore.getState().left.loading).toBe(false);
+  });
+
+  it('15. aligns dual multi-frame videos with frameOffset across stepFramesOrFiles and setSyncFrameCursor', async () => {
+    const vidL = '/vidL/a.mp4';
+    const vidR = '/vidR/b.mov';
+    dirsByPath['/vidL'] = { dirPath: '/vidL', dirs: [], files: [makeEntry(vidL)] };
+    dirsByPath['/vidR'] = { dirPath: '/vidR', dirs: [], files: [makeEntry(vidR)] };
+
+    for (let i = 0; i < 6; i++) {
+      framesByKey[`${vidL}#${i}`] = makeFrame({
+        filePath: vidL,
+        fileName: 'a.mp4',
+        format: 'mp4',
+        isRaw: false,
+        isVideo: true,
+        videoCodec: 'h264',
+        videoFps: 24,
+        bitDepth: 8,
+        sampleType: 'uint8',
+        channels: 3,
+        colorModel: 'rgb',
+        data: new Uint8Array(100 * 100 * 3),
+        actualMin: 0,
+        actualMax: 255,
+        frameIndex: i,
+        totalFrames: 6
+      });
+      framesByKey[`${vidR}#${i}`] = makeFrame({
+        filePath: vidR,
+        fileName: 'b.mov',
+        format: 'mov',
+        isRaw: false,
+        isVideo: true,
+        videoCodec: 'prores',
+        videoFps: 24,
+        bitDepth: 8,
+        sampleType: 'uint8',
+        channels: 3,
+        colorModel: 'rgb',
+        data: new Uint8Array(100 * 100 * 3),
+        actualMin: 0,
+        actualMax: 255,
+        frameIndex: i,
+        totalFrames: 6
+      });
+    }
+
+    useAppStore.getState().setViewMode('compare');
+    await useAppStore.getState().loadFileOnSide('left', vidL);
+    await useAppStore.getState().loadFileOnSide('right', vidR);
+
+    await useAppStore.getState().setFrameOffset(2);
+    expect(useAppStore.getState().syncFrameCursor).toBe(0);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(0);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(2);
+
+    await useAppStore.getState().stepFramesOrFiles(1);
+    expect(useAppStore.getState().syncFrameCursor).toBe(1);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(1);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(3);
+
+    await useAppStore.getState().setSyncFrameCursor(4);
+    expect(useAppStore.getState().syncFrameCursor).toBe(4);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(4);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(5);
+
+    await useAppStore.getState().stepFramesOrFiles(-2);
+    expect(useAppStore.getState().syncFrameCursor).toBe(2);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(2);
+    expect(useAppStore.getState().right.frame?.frameIndex).toBe(4);
+    expect(scanMock).not.toHaveBeenCalled();
   });
 });

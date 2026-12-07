@@ -3,7 +3,8 @@ export type CompareLayout = 'side-by-side' | 'curtain';
 export type InterpolationMethod = 'nearest' | 'bilinear' | 'bicubic' | 'box';
 export type PairingMode = 'sequence' | 'stem';
 export type Side = 'left' | 'right';
-export type RawBitDepth = 8 | 16;
+export type SampleType = 'uint8' | 'uint16' | 'float16' | 'float32';
+export type RawBitDepth = 8 | 16 | 32;
 export type Endianness = 'le' | 'be';
 export type ColorModel = 'gray' | 'rgb' | 'rgba';
 export type SliderCeiling = 1023 | 4095 | 16383 | 65535;
@@ -13,21 +14,27 @@ export interface RawParseConfig {
   height: number;
   bitDepth: RawBitDepth;
   endian: Endianness;
+  sampleType?: SampleType;
 }
 
 export interface DecodedImageFrame {
   filePath: string;
   fileName: string;
-  format: string; // 'png' | 'jpg' | 'bmp' | 'webp' | 'raw'
+  format: string; // 'png' | 'jpg' | 'bmp' | 'webp' | 'raw' | 'mp4' | 'mkv' | ...
   isRaw: boolean;
+  isVideo?: boolean;
+  videoCodec?: string;
+  videoFps?: number;
+  videoPixFmt?: string;
   width: number;
   height: number;
   channels: 1 | 3 | 4;
   colorModel: ColorModel;
-  bitDepth: 8 | 16;
-  data: Uint8Array | Uint16Array; // Unmapped raw pixel values
-  actualMin: number; // Exact min across color channels (excluding alpha)
-  actualMax: number; // Exact max across color channels (excluding alpha)
+  bitDepth: RawBitDepth;
+  sampleType?: SampleType;
+  data: Uint8Array | Uint16Array | Float32Array; // Unmapped raw pixel values
+  actualMin: number; // Exact finite min across color channels (excluding alpha)
+  actualMax: number; // Exact finite max across color channels (excluding alpha)
   frameIndex: number; // 0-based
   totalFrames: number; // >= 1
   hasTrailingBytes?: boolean;
@@ -45,7 +52,7 @@ export interface RawReadError {
 export type RawReadResult =
   | {
       ok: true;
-      data: Uint8Array | Uint16Array;
+      data: Uint8Array | Uint16Array | Float32Array;
       totalFrames: number;
       frameIndex: number;
       hasTrailingBytes: boolean;
@@ -55,6 +62,31 @@ export type RawReadResult =
   | {
       ok: false;
       error: RawReadError;
+    };
+
+export interface VideoReadError {
+  code: 'FFMPEG_NOT_FOUND' | 'NO_VIDEO_STREAM' | 'DECODE_ERROR' | 'IO_ERROR';
+  message: string;
+}
+
+export type VideoFrameResult =
+  | {
+      ok: true;
+      width: number;
+      height: number;
+      channels: 1 | 3;
+      bitDepth: 8 | 16;
+      sampleType: 'uint8' | 'uint16';
+      data: Uint8Array | Uint16Array;
+      frameIndex: number;
+      totalFrames: number;
+      codec: string;
+      fps: number;
+      pixFmt: string;
+    }
+  | {
+      ok: false;
+      error: VideoReadError;
     };
 
 export interface DirectoryEntryNode {
@@ -141,6 +173,12 @@ export interface SmokeReport {
     totalFrames: number;
     frame1FirstPixel: number;
   };
+  videoDecoded?: {
+    width: number;
+    height: number;
+    totalFrames: number;
+    frame1Red: number;
+  };
   error?: string;
 }
 
@@ -155,6 +193,7 @@ export interface ElectronAPI {
     config: RawParseConfig,
     frameIndex: number
   ) => Promise<RawReadResult>;
+  readVideoFrame: (filePath: string, frameIndex: number) => Promise<VideoFrameResult>;
   scanRawGlobalMinMax: (
     scanId: string,
     filePath: string,

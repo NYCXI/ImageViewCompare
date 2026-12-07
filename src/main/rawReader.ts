@@ -1,4 +1,10 @@
 import fs from 'node:fs';
+import {
+  bytesPerSample,
+  isFloatSampleType,
+  resolveSampleType,
+  sampleTypeLabel
+} from '../shared/constants';
 import { suggestResolutionsForSize } from '../shared/rawInference';
 import type {
   RawGlobalMinMaxResult,
@@ -6,6 +12,30 @@ import type {
   RawParseConfig,
   RawReadResult
 } from '../shared/types';
+
+const FLOAT16_TO_FLOAT32_TABLE = (() => {
+  const table = new Float32Array(65536);
+  for (let bits = 0; bits < 65536; bits++) {
+    const sign = (bits >>> 15) & 1;
+    const exp = (bits >>> 10) & 0x1f;
+    const frac = bits & 0x3ff;
+    let val: number;
+    if (exp === 0) {
+      val =
+        frac === 0
+          ? sign
+            ? -0
+            : 0
+          : (sign ? -1 : 1) * Math.pow(2, -14) * (frac / 1024);
+    } else if (exp === 0x1f) {
+      val = frac !== 0 ? Number.NaN : sign ? -Infinity : Infinity;
+    } else {
+      val = (sign ? -1 : 1) * Math.pow(2, exp - 15) * (1 + frac / 1024);
+    }
+    table[bits] = val;
+  }
+  return table;
+})();
 
 /**
  * Read a single frame of YUV400 / grayscale RAW data from disk at the given 0-based frame index.
@@ -16,7 +46,7 @@ export async function readRawFrameFromFile(
   config: RawParseConfig,
   frameIndex: number
 ): Promise<RawReadResult> {
-  const { width, height, bitDepth, endian } = config;
+  const { width, height, endian } = config;
 
   if (
     !Number.isInteger(width) ||
@@ -36,9 +66,10 @@ export async function readRawFrameFromFile(
     };
   }
 
+  const sampleType = resolveSampleType(config);
+  const bpp = bytesPerSample(sampleType);
   const pixelCount = width * height;
-  const bytesPerPixel = bitDepth === 16 ? 2 : 1;
-  const frameBytes = pixelCount * bytesPerPixel;
+  const frameBytes = pixelCount * bpp;
 
   let handle: fs.promises.FileHandle | null = null;
   try {
@@ -50,7 +81,7 @@ export async function readRawFrameFromFile(
         ok: false,
         error: {
           code: 'FILE_TOO_SMALL',
-          message: `File size (${stat.size} bytes) is smaller than one ${width}x${height} ${bitDepth}-bit frame (${frameBytes} bytes).`,
+          message: `File size (${stat.size} bytes) is smaller than one ${width}x${height} ${sampleTypeLabel(sampleType)} frame (${frameBytes} bytes).`,
           fileSize: stat.size,
           expectedBytes: frameBytes,
           suggestedResolutions: suggestResolutionsForSize(stat.size)
@@ -88,35 +119,50 @@ export async function readRawFrameFromFile(
       totalRead += bytesRead;
     }
 
-    if (bitDepth === 8) {
-      const data = new Uint8Array(
+    let data: Uint8Array | Uint16Array | Float32Array;
+    if (sampleType === 'uint8') {
+      data = new Uint8Array(
         buf.buffer.slice(buf.byteOffset, buf.byteOffset + frameBytes)
       );
-      return {
-        ok: true,
-        data,
-        totalFrames,
-        frameIndex: safeFrame,
-        hasTrailingBytes: remainderBytes > 0,
-        remainderBytes,
-        fileSize: stat.size
-      };
-    }
-
-    const out = new Uint16Array(pixelCount);
-    if (endian === 'le') {
-      for (let i = 0; i < pixelCount; i++) {
-        out[i] = buf[2 * i] | (buf[2 * i + 1] << 8);
+    } else if (sampleType === 'uint16') {
+      const out = new Uint16Array(pixelCount);
+      if (endian === 'le') {
+        for (let i = 0; i < pixelCount; i++) {
+          out[i] = buf[2 * i] | (buf[2 * i + 1] << 8);
+        }
+      } else {
+        for (let i = 0; i < pixelCount; i++) {
+          out[i] = (buf[2 * i] << 8) | buf[2 * i + 1];
+        }
       }
+      data = out;
+    } else if (sampleType === 'float16') {
+      const out = new Float32Array(pixelCount);
+      if (endian === 'le') {
+        for (let i = 0; i < pixelCount; i++) {
+          const u16 = buf[2 * i] | (buf[2 * i + 1] << 8);
+          out[i] = FLOAT16_TO_FLOAT32_TABLE[u16];
+        }
+      } else {
+        for (let i = 0; i < pixelCount; i++) {
+          const u16 = (buf[2 * i] << 8) | buf[2 * i + 1];
+          out[i] = FLOAT16_TO_FLOAT32_TABLE[u16];
+        }
+      }
+      data = out;
     } else {
+      const out = new Float32Array(pixelCount);
+      const view = new DataView(buf.buffer, buf.byteOffset, frameBytes);
+      const littleEndian = endian === 'le';
       for (let i = 0; i < pixelCount; i++) {
-        out[i] = (buf[2 * i] << 8) | buf[2 * i + 1];
+        out[i] = view.getFloat32(i * 4, littleEndian);
       }
+      data = out;
     }
 
     return {
       ok: true,
-      data: out,
+      data,
       totalFrames,
       frameIndex: safeFrame,
       hasTrailingBytes: remainderBytes > 0,
@@ -155,7 +201,7 @@ export async function scanRawGlobalMinMaxFromFile(
     onProgress?: (info: Omit<RawGlobalScanProgress, 'scanId'>) => void;
   }
 ): Promise<RawGlobalMinMaxResult> {
-  const { width, height, bitDepth, endian } = config;
+  const { width, height, endian } = config;
 
   if (
     !Number.isInteger(width) ||
@@ -175,11 +221,13 @@ export async function scanRawGlobalMinMaxFromFile(
     };
   }
 
-  const bytesPerPixel = bitDepth === 16 ? 2 : 1;
-  const frameBytes = width * height * bytesPerPixel;
-  // Ensure chunkSize is always an even number of bytes >= 2 so 16-bit samples never split across chunks
+  const sampleType = resolveSampleType(config);
+  const bpp = bytesPerSample(sampleType);
+  const isFloat = isFloatSampleType(sampleType);
+  const frameBytes = width * height * bpp;
+  // Ensure chunkSize is always a multiple of bpp so multi-byte samples never split across chunks
   const rawChunk = options?.chunkBytes ?? 4 * 1024 * 1024;
-  const chunkSize = Math.max(2, rawChunk & ~1);
+  const chunkSize = Math.max(bpp, Math.floor(rawChunk / bpp) * bpp);
 
   let handle: fs.promises.FileHandle | null = null;
   try {
@@ -191,7 +239,7 @@ export async function scanRawGlobalMinMaxFromFile(
         ok: false,
         error: {
           code: 'FILE_TOO_SMALL',
-          message: `File size (${stat.size} bytes) is smaller than one ${width}x${height} ${bitDepth}-bit frame (${frameBytes} bytes).`,
+          message: `File size (${stat.size} bytes) is smaller than one ${width}x${height} ${sampleTypeLabel(sampleType)} frame (${frameBytes} bytes).`,
           fileSize: stat.size,
           expectedBytes: frameBytes,
           suggestedResolutions: suggestResolutionsForSize(stat.size)
@@ -240,21 +288,50 @@ export async function scanRawGlobalMinMaxFromFile(
         chunkRead += bytesRead;
       }
 
-      if (bitDepth === 8) {
+      if (sampleType === 'uint8') {
         for (let i = 0; i < chunkRead; i++) {
           const v = buf[i];
           if (v < min) min = v;
           if (v > max) max = v;
         }
-      } else if (endian === 'le') {
-        for (let i = 0; i + 1 < chunkRead; i += 2) {
-          const v = buf[i] | (buf[i + 1] << 8);
-          if (v < min) min = v;
-          if (v > max) max = v;
+      } else if (sampleType === 'uint16') {
+        if (endian === 'le') {
+          for (let i = 0; i + 1 < chunkRead; i += 2) {
+            const v = buf[i] | (buf[i + 1] << 8);
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        } else {
+          for (let i = 0; i + 1 < chunkRead; i += 2) {
+            const v = (buf[i] << 8) | buf[i + 1];
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        }
+      } else if (sampleType === 'float16') {
+        if (endian === 'le') {
+          for (let i = 0; i + 1 < chunkRead; i += 2) {
+            const u16 = buf[i] | (buf[i + 1] << 8);
+            const v = FLOAT16_TO_FLOAT32_TABLE[u16];
+            if (!Number.isFinite(v)) continue;
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        } else {
+          for (let i = 0; i + 1 < chunkRead; i += 2) {
+            const u16 = (buf[i] << 8) | buf[i + 1];
+            const v = FLOAT16_TO_FLOAT32_TABLE[u16];
+            if (!Number.isFinite(v)) continue;
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
         }
       } else {
-        for (let i = 0; i + 1 < chunkRead; i += 2) {
-          const v = (buf[i] << 8) | buf[i + 1];
+        const view = new DataView(buf.buffer, buf.byteOffset, chunkRead);
+        const littleEndian = endian === 'le';
+        for (let i = 0; i + 3 < chunkRead; i += 4) {
+          const v = view.getFloat32(i, littleEndian);
+          if (!Number.isFinite(v)) continue;
           if (v < min) min = v;
           if (v > max) max = v;
         }
@@ -270,7 +347,7 @@ export async function scanRawGlobalMinMaxFromFile(
           totalBytes: validBytes,
           progress: validBytes > 0 ? offset / validBytes : 1,
           currentMin: min === Infinity ? 0 : min,
-          currentMax: max === -Infinity ? 0 : max
+          currentMax: min === Infinity ? (isFloat ? 1 : 0) : max
         });
       }
 
@@ -279,10 +356,19 @@ export async function scanRawGlobalMinMaxFromFile(
       }
     }
 
+    if (min === Infinity) {
+      return {
+        ok: true,
+        min: 0,
+        max: isFloat ? 1 : 0,
+        totalFrames
+      };
+    }
+
     return {
       ok: true,
-      min: min === Infinity ? 0 : min,
-      max: max === -Infinity ? 0 : max,
+      min,
+      max,
       totalFrames
     };
   } catch (err) {

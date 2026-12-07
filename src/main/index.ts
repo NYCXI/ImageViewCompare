@@ -15,6 +15,7 @@ import {
   readFileBytes
 } from './fsService';
 import { readRawFrameFromFile, scanRawGlobalMinMaxFromFile } from './rawReader';
+import { readVideoFrameFromFile } from './videoReader';
 import type {
   RawParseConfig,
   ResolvedTheme,
@@ -247,6 +248,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
+    'video:readFrame',
+    (_event, filePath: string, frameIndex: number) =>
+      readVideoFrameFromFile(filePath, frameIndex)
+  );
+
+  ipcMain.handle(
     'dialog:open',
     async (
       _event,
@@ -267,7 +274,7 @@ function registerIpcHandlers(): void {
           : {
               filters: [
                 {
-                  name: 'Supported Images',
+                  name: 'Supported Images & Videos',
                   extensions: [
                     'png',
                     'jpg',
@@ -276,7 +283,14 @@ function registerIpcHandlers(): void {
                     'webp',
                     'bin',
                     'yuv',
-                    'raw'
+                    'raw',
+                    'mp4',
+                    'mkv',
+                    'mov',
+                    'avi',
+                    'webm',
+                    'm4v',
+                    'y4m'
                   ]
                 },
                 { name: 'All Files', extensions: ['*'] }

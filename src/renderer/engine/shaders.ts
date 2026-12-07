@@ -29,15 +29,29 @@ uniform int u_method; // 0 = nearest, 1 = bilinear, 2 = bicubic, 3 = box
 uniform float u_min;
 uniform float u_max;
 uniform int u_bitDepth;
+uniform int u_isFloat;
 uniform int u_isGray;
 uniform int u_hasAlpha;
 uniform int u_rawPassthrough; // 1 = FBO raw float resample, 0 = display normalize + composite
 uniform vec2 u_footprint;
 uniform int u_isLightTheme;
 
+vec4 sanitizeFloatSample(vec4 s) {
+  if (u_isFloat == 0) {
+    return s;
+  }
+  return vec4(
+    (isnan(s.r) || isinf(s.r)) ? u_min : s.r,
+    (isnan(s.g) || isinf(s.g)) ? u_min : s.g,
+    (isnan(s.b) || isinf(s.b)) ? u_min : s.b,
+    (isnan(s.a) || isinf(s.a)) ? 1.0 : s.a
+  );
+}
+
 vec4 fetchClamped(ivec2 coord) {
   ivec2 c = clamp(coord, ivec2(0), u_texSize - 1);
-  return texelFetch(u_tex, c, 0);
+  vec4 s = texelFetch(u_tex, c, 0);
+  return (u_isFloat == 1) ? sanitizeFloatSample(s) : s;
 }
 
 vec4 sampleNearest(vec2 uv) {
@@ -88,6 +102,9 @@ vec4 sampleBicubic(vec2 uv) {
     sum += wy[dy + 1] * rowSum;
   }
 
+  if (u_isFloat == 1) {
+    return sum;
+  }
   float maxVal = (u_bitDepth == 16) ? 65535.0 : 255.0;
   return clamp(sum, vec4(0.0), vec4(maxVal));
 }
@@ -175,7 +192,10 @@ void main() {
   vec4 raw = sampleByMethod(uv);
 
   vec3 normRGB;
-  if (u_bitDepth == 16) {
+  if (u_isFloat == 1) {
+    float denom = max(u_max - u_min, 1e-12);
+    normRGB = clamp((raw.rgb - vec3(u_min)) / denom, 0.0, 1.0);
+  } else if (u_bitDepth == 16) {
     float denom = max(u_max - u_min, 1.0);
     normRGB = clamp((raw.rgb - vec3(u_min)) / denom, 0.0, 1.0);
   } else {
@@ -187,8 +207,13 @@ void main() {
   }
 
   if (u_hasAlpha == 1) {
-    float maxAlpha = (u_bitDepth == 16) ? 65535.0 : 255.0;
-    float alpha = clamp(raw.a / maxAlpha, 0.0, 1.0);
+    float alpha;
+    if (u_isFloat == 1) {
+      alpha = clamp(raw.a, 0.0, 1.0);
+    } else {
+      float maxAlpha = (u_bitDepth == 16) ? 65535.0 : 255.0;
+      alpha = clamp(raw.a / maxAlpha, 0.0, 1.0);
+    }
     ivec2 tile = ivec2(floor(gl_FragCoord.xy / 8.0));
     bool even = ((tile.x + tile.y) & 1) == 0;
     vec3 checkerA = (u_isLightTheme == 1)
