@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { encode as encodePng } from 'fast-png';
 import jpeg from 'jpeg-js';
 import bmp from 'bmp-js';
@@ -163,4 +164,112 @@ fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, '08_single_160x120_16bit_be.bin'), buf);
 }
 
-console.log(`Generated 8 sample files in ${outDir}`);
+// 9. Multi-frame float32 LE RAW (160x120, 3 frames, range [-0.5, 1.5])
+{
+  const w = 160;
+  const h = 120;
+  const frames = 3;
+  const buf = Buffer.alloc(w * h * 4 * frames);
+  for (let f = 0; f < frames; f++) {
+    const baseByte = f * w * h * 4;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const val = -0.5 + (x / (w - 1)) * 1.5 + f * 0.25;
+        buf.writeFloatLE(val, baseByte + (y * w + x) * 4);
+      }
+    }
+  }
+  fs.writeFileSync(path.join(outDir, '09_seq_160x120_fp32_le.raw'), buf);
+}
+
+// 10. Multi-frame B-frame MP4 & 10-bit MKV (320x240, 12 frames) when bundled ffmpeg exists
+{
+  const binName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const osDir =
+    process.platform === 'win32'
+      ? `win-${process.arch}`
+      : process.platform === 'darwin'
+        ? `mac-${process.arch}`
+        : `linux-${process.arch}`;
+  const ffmpegCandidate = path.resolve('resources/ffmpeg', osDir, binName);
+  const ffmpegBin = fs.existsSync(ffmpegCandidate) ? ffmpegCandidate : 'ffmpeg';
+
+  const w = 320;
+  const h = 240;
+  const frames = 12;
+  const rgbBuf = Buffer.alloc(w * h * 3 * frames);
+  for (let f = 0; f < frames; f++) {
+    const base = f * w * h * 3;
+    const red = 20 + f * 18;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = base + (y * w + x) * 3;
+        rgbBuf[idx] = red;
+        rgbBuf[idx + 1] = Math.round((x / (w - 1)) * 220);
+        rgbBuf[idx + 2] = Math.round((y / (h - 1)) * 220);
+      }
+    }
+  }
+
+  try {
+    const mp4Path = path.join(outDir, '10_seq_320x240_h264.mp4');
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgb24',
+        '-s',
+        `${w}x${h}`,
+        '-r',
+        '24',
+        '-i',
+        '-',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-g',
+        '6',
+        '-bf',
+        '2',
+        mp4Path
+      ],
+      { input: rgbBuf, stdio: ['pipe', 'ignore', 'ignore'] }
+    );
+
+    const mkvPath = path.join(outDir, '11_seq_320x240_10bit.mkv');
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgb24',
+        '-s',
+        `${w}x${h}`,
+        '-r',
+        '24',
+        '-i',
+        '-',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p10le',
+        '-g',
+        '6',
+        '-bf',
+        '2',
+        mkvPath
+      ],
+      { input: rgbBuf, stdio: ['pipe', 'ignore', 'ignore'] }
+    );
+  } catch (err) {
+    console.warn('Skipped generating sample videos (ffmpeg unavailable):', err instanceof Error ? err.message : err);
+  }
+}
+
+console.log(`Generated sample files in ${outDir}`);

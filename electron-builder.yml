@@ -10,6 +10,11 @@ files:
 mac:
   category: public.app-category.graphics-design
   icon: build/icon.png
+  extraResources:
+    - from: resources/ffmpeg/mac-${arch}
+      to: bin
+      filter:
+        - "**/*"
   target:
     - target: dmg
       arch:
@@ -21,6 +26,11 @@ mac:
 win:
   icon: build/icon.png
   artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
+  extraResources:
+    - from: resources/ffmpeg/win-${arch}
+      to: bin
+      filter:
+        - "**/*"
   target:
     - target: nsis
       arch:
@@ -31,6 +41,11 @@ win:
 linux:
   icon: build/icon.png
   category: Graphics
+  extraResources:
+    - from: resources/ffmpeg/linux-${arch}
+      to: bin
+      filter:
+        - "**/*"
   target:
     - target: AppImage
       arch:

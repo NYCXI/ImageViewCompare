@@ -32,12 +32,15 @@ jobs:
         include:
           - os: macos-latest
             platform: mac
+            ffmpeg_cmd: node scripts/ensure-ffmpeg.mjs darwin-arm64 darwin-x64
             cmd: pnpm exec electron-builder --mac dmg zip
           - os: windows-latest
             platform: win
+            ffmpeg_cmd: node scripts/ensure-ffmpeg.mjs win32-x64
             cmd: pnpm exec electron-builder --win nsis zip
           - os: ubuntu-latest
             platform: linux
+            ffmpeg_cmd: node scripts/ensure-ffmpeg.mjs linux-x64
             cmd: pnpm exec electron-builder --linux AppImage deb
 
     runs-on: ${{ matrix.os }}
@@ -51,6 +54,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile --allow-build electron --allow-build esbuild --allow-build electron-winstaller || pnpm install --allow-build electron --allow-build esbuild --allow-build electron-winstaller
+      - name: Fetch static FFmpeg binary
+        run: ${{ matrix.ffmpeg_cmd }}
       - run: pnpm build
       - name: Package application
         env:

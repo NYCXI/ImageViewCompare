@@ -5,3 +5,4 @@ sample_data/
 .DS_Store
 *.log
 *.tsbuildinfo
+resources/ffmpeg/
