@@ -1257,4 +1257,213 @@ describe('useAppStore state machine', () => {
     expect(useAppStore.getState().right.frame?.frameIndex).toBe(4);
     expect(scanMock).not.toHaveBeenCalled();
   });
+
+  it('16. manages sliderRangeMode defaults, 10-bit video ceiling->fit convergence, and ceiling preset switching', async () => {
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().left.fitAnchorBounds).toBeNull();
+    expect(useAppStore.getState().percentileClip).toBe(99.5);
+
+    const png16 = '/range/img16.png';
+    const vid10 = '/range/vid10.mp4';
+    dirsByPath['/range'] = {
+      dirPath: '/range',
+      dirs: [],
+      files: [makeEntry(png16), makeEntry(vid10)]
+    };
+
+    framesByKey[png16] = makeFrame({
+      filePath: png16,
+      fileName: 'img16.png',
+      bitDepth: 16,
+      actualMin: 200,
+      actualMax: 1800
+    });
+    framesByKey[`${vid10}#0`] = makeFrame({
+      filePath: vid10,
+      fileName: 'vid10.mp4',
+      format: 'mp4',
+      isRaw: false,
+      isVideo: true,
+      bitDepth: 16,
+      sampleType: 'uint16',
+      actualMin: 4000,
+      actualMax: 42000,
+      frameIndex: 0,
+      totalFrames: 2
+    });
+
+    // 16-bit PNG starts in 'fit' mode
+    await useAppStore.getState().loadFileOnSide('left', png16);
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().left.fitAnchorBounds).toBeNull();
+
+    // Switching to ceiling preset 65535 sets mode='ceiling' and locks minMax; switching back to 'fit' keeps [200, 1800]
+    useAppStore.getState().setSliderRangeMode('left', 65535);
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('ceiling');
+    expect(useAppStore.getState().left.minMax.sliderCeiling).toBe(65535);
+    expect(useAppStore.getState().left.minMax.isManualLocked).toBe(true);
+
+    useAppStore.getState().setMinMax('left', 0, 65535);
+    useAppStore.getState().setSliderRangeMode('left', 'fit');
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().left.minMax.min).toBe(200);
+    expect(useAppStore.getState().left.minMax.max).toBe(1800);
+    expect(useAppStore.getState().left.minMax.isManualLocked).toBe(true);
+
+    // 10-bit video initializes to 'ceiling' [0, 65535] locked
+    await useAppStore.getState().loadFileOnSide('left', vid10);
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('ceiling');
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 0,
+      max: 65535,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+
+    // Switching 10-bit video from 'ceiling' to 'fit' converges minMax to frame [4000, 42000] while preserving lock
+    useAppStore.getState().setSliderRangeMode('left', 'fit');
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().left.fitAnchorBounds).toBeNull();
+    expect(useAppStore.getState().left.minMax).toEqual({
+      min: 4000,
+      max: 42000,
+      sliderCeiling: 65535,
+      isManualLocked: true
+    });
+  });
+
+  it('17. applies percentileClip Min/Max for single & linked compare, preserves across frame step, and clears on resetAutoMinMax', async () => {
+    const seqL = '/pct/left_100x100_16bit.raw';
+    const seqR = '/pct/right_100x100_16bit.raw';
+    dirsByPath['/pct'] = {
+      dirPath: '/pct',
+      dirs: [],
+      files: [makeEntry(seqL), makeEntry(seqR)]
+    };
+
+    const dataL0 = new Uint16Array(10000);
+    for (let i = 0; i < 10000; i++) dataL0[i] = 1000 + (i % 501); // [1000, 1500]
+    dataL0[0] = 0;
+    dataL0[9999] = 65535;
+
+    const dataL1 = new Uint16Array(10000);
+    for (let i = 0; i < 10000; i++) dataL1[i] = 2000 + (i % 501);
+
+    const dataR0 = new Uint16Array(10000);
+    for (let i = 0; i < 10000; i++) dataR0[i] = 800 + (i % 1201); // [800, 2000]
+    dataR0[0] = 0;
+    dataR0[9999] = 65535;
+
+    framesByKey[`${seqL}#0`] = makeFrame({
+      filePath: seqL,
+      fileName: 'left_100x100_16bit.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 100,
+      height: 100,
+      bitDepth: 16,
+      data: dataL0,
+      actualMin: 0,
+      actualMax: 65535,
+      frameIndex: 0,
+      totalFrames: 2
+    });
+    framesByKey[`${seqL}#1`] = makeFrame({
+      filePath: seqL,
+      fileName: 'left_100x100_16bit.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 100,
+      height: 100,
+      bitDepth: 16,
+      data: dataL1,
+      actualMin: 2000,
+      actualMax: 2500,
+      frameIndex: 1,
+      totalFrames: 2
+    });
+    framesByKey[`${seqR}#0`] = makeFrame({
+      filePath: seqR,
+      fileName: 'right_100x100_16bit.raw',
+      format: 'raw',
+      isRaw: true,
+      width: 100,
+      height: 100,
+      bitDepth: 16,
+      data: dataR0,
+      actualMin: 0,
+      actualMax: 65535,
+      frameIndex: 0,
+      totalFrames: 1
+    });
+
+    await useAppStore.getState().loadFileOnSide('left', seqL);
+
+    // Update percentileClip with clamping & apply single-side percentile
+    useAppStore.getState().setPercentileClip(105);
+    expect(useAppStore.getState().percentileClip).toBe(100);
+    useAppStore.getState().setPercentileClip(99.5);
+    expect(useAppStore.getState().percentileClip).toBe(99.5);
+
+    useAppStore.getState().applyPercentileMinMax('left');
+    const leftAfterPct = useAppStore.getState().left;
+    expect(leftAfterPct.minMax.min).toBeGreaterThanOrEqual(1000);
+    expect(leftAfterPct.minMax.max).toBeLessThanOrEqual(1500);
+    expect(leftAfterPct.minMax.isManualLocked).toBe(true);
+    expect(leftAfterPct.sliderRangeMode).toBe('fit');
+    expect(leftAfterPct.fitAnchorBounds).toEqual({
+      min: leftAfterPct.minMax.min,
+      max: leftAfterPct.minMax.max
+    });
+
+    // Intra-file frame switch preserves locked percentile minMax & fitAnchorBounds
+    await useAppStore.getState().setFrameIndex('left', 1);
+    expect(useAppStore.getState().left.frame?.frameIndex).toBe(1);
+    expect(useAppStore.getState().left.fitAnchorBounds).toEqual({
+      min: leftAfterPct.minMax.min,
+      max: leftAfterPct.minMax.max
+    });
+
+    // Switch back to frame 0, then resetAutoMinMax clears fitAnchorBounds
+    await useAppStore.getState().setFrameIndex('left', 0);
+    useAppStore.getState().resetAutoMinMax('left');
+    expect(useAppStore.getState().left.fitAnchorBounds).toBeNull();
+    expect(useAppStore.getState().left.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().left.minMax.isManualLocked).toBe(false);
+    expect(useAppStore.getState().left.minMax.min).toBe(0);
+    expect(useAppStore.getState().left.minMax.max).toBe(65535);
+
+    // Compare mode linked percentile union
+    useAppStore.getState().setViewMode('compare');
+    await useAppStore.getState().loadFileOnSide('right', seqR);
+
+    useAppStore.getState().applyPercentileMinMax(undefined, 99.0);
+    expect(useAppStore.getState().percentileClip).toBe(99);
+    const cmpLeft = useAppStore.getState().left;
+    const cmpRight = useAppStore.getState().right;
+    expect(cmpLeft.minMax.min).toBeGreaterThanOrEqual(800);
+    expect(cmpLeft.minMax.max).toBeLessThanOrEqual(2000);
+    expect(cmpLeft.minMax).toEqual(cmpRight.minMax);
+    expect(cmpLeft.sliderRangeMode).toBe('fit');
+    expect(cmpRight.sliderRangeMode).toBe('fit');
+    expect(cmpLeft.fitAnchorBounds).toEqual({
+      min: cmpLeft.minMax.min,
+      max: cmpLeft.minMax.max
+    });
+    expect(cmpRight.fitAnchorBounds).toEqual(cmpLeft.fitAnchorBounds);
+
+    // Unlink, switch right to ceiling, then re-link syncs sliderRangeMode & fitAnchorBounds from locked left
+    useAppStore.getState().toggleLinkMinMax();
+    useAppStore.getState().setSliderCeiling('right', 4095);
+    expect(useAppStore.getState().right.sliderRangeMode).toBe('ceiling');
+    expect(useAppStore.getState().right.fitAnchorBounds).toBeNull();
+
+    useAppStore.getState().toggleLinkMinMax();
+    expect(useAppStore.getState().right.sliderRangeMode).toBe('fit');
+    expect(useAppStore.getState().right.fitAnchorBounds).toEqual(cmpLeft.fitAnchorBounds);
+
+    // resetStore resets percentileClip back to 99.5
+    useAppStore.getState().resetStore();
+    expect(useAppStore.getState().percentileClip).toBe(99.5);
+  });
 });

@@ -1,13 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Link2, Link2Off, RotateCcw } from 'lucide-react';
 import {
+  DecodedImageFrame,
   Endianness,
   MinMaxScope,
   MinMaxWindow,
   RawParseConfig,
   SampleType,
   Side,
-  SliderCeiling
+  SliderCeiling,
+  SliderRangeMode
 } from '@shared/types';
 import {
   SLIDER_CEILING_PRESETS,
@@ -16,6 +18,12 @@ import {
   resolveSampleType,
   sampleTypeLabel
 } from '@shared/constants';
+import {
+  clampPercentileValue,
+  computeAdaptiveTrackBounds,
+  computeTrackHistogram,
+  computeWheelStep
+} from '@renderer/engine/histogram';
 import {
   getEffectiveAutoBounds,
   getFileExtension,
@@ -27,6 +35,7 @@ import {
 import { Badge } from '@renderer/components/ui/Badge';
 import { Button } from '@renderer/components/ui/Button';
 import { SegmentedControl } from '@renderer/components/ui/SegmentedControl';
+import { DualRangeSlider } from '@renderer/components/DualRangeSlider';
 
 interface SideRawEditorProps {
   side: Side;
@@ -78,6 +87,52 @@ const CEILING_OPTIONS = SLIDER_CEILING_PRESETS.map((preset) => ({
   title: `滑块量程上限 ${preset.ceiling}`
 }));
 
+const UINT16_RANGE_OPTIONS: Array<{ value: string; label: string; title: string }> = [
+  {
+    value: 'fit',
+    label: '自适应',
+    title: '按图像有效像素分布自适应聚焦轨道（含 10% 余量）'
+  },
+  ...CEILING_OPTIONS
+];
+
+function isIncompleteNumericDraft(trimmed: string, allowFloat: boolean): boolean {
+  if (trimmed === '') return true;
+  if (!allowFloat) {
+    return !/^\d+$/.test(trimmed);
+  }
+  return (
+    trimmed === '-' ||
+    trimmed === '+' ||
+    trimmed.endsWith('.') ||
+    /[eE][+-]?$/.test(trimmed)
+  );
+}
+
+function useNonPassiveWheel(
+  ref: React.RefObject<HTMLInputElement | null>,
+  onWheelStep: (dir: 1 | -1, shiftKey: boolean) => void
+): void {
+  const handlerRef = useRef(onWheelStep);
+  handlerRef.current = onWheelStep;
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const listener = (e: WheelEvent) => {
+      const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (rawDelta === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handlerRef.current(rawDelta < 0 ? 1 : -1, e.shiftKey);
+    };
+    el.addEventListener('wheel', listener, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', listener);
+    };
+  }, [ref]);
+}
+
 const MINMAX_SCOPE_OPTIONS: Array<{ value: MinMaxScope; label: string; title: string }> = [
   { value: 'frame', label: '逐帧极值', title: '按当前单帧像素极值归一化' },
   { value: 'sequence', label: '全局极值', title: '扫描整段多帧序列的全局最小/最大值归一化' }
@@ -125,7 +180,7 @@ const SideRawEditor: React.FC<SideRawEditorProps> = ({ side, label, badgeVariant
                 commitDimensions();
               }
             }}
-            className="no-spinner h-6 w-[64px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
+            className="app-no-drag no-spinner h-6 w-[64px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
           />
           <span className="text-[var(--muted-foreground)]">×</span>
           <label className="text-[var(--muted-foreground)] text-[11px]">H</label>
@@ -140,7 +195,7 @@ const SideRawEditor: React.FC<SideRawEditorProps> = ({ side, label, badgeVariant
                 commitDimensions();
               }
             }}
-            className="no-spinner h-6 w-[64px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
+            className="app-no-drag no-spinner h-6 w-[64px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
           />
         </div>
 
@@ -219,6 +274,9 @@ interface MinMaxSliderGroupProps {
   actualMin: number;
   actualMax: number;
   isFloat: boolean;
+  framesForHistogram: ReadonlyArray<DecodedImageFrame | null | undefined>;
+  sliderRangeMode: SliderRangeMode;
+  fitAnchorBounds: { min: number; max: number } | null;
 }
 
 const MinMaxSliderGroup: React.FC<MinMaxSliderGroupProps> = ({
@@ -228,16 +286,27 @@ const MinMaxSliderGroup: React.FC<MinMaxSliderGroupProps> = ({
   minMax,
   actualMin,
   actualMax,
-  isFloat
+  isFloat,
+  framesForHistogram,
+  sliderRangeMode,
+  fitAnchorBounds
 }) => {
+  const percentileClip = useAppStore((s) => s.percentileClip);
   const setMinMax = useAppStore((s) => s.setMinMax);
-  const setSliderCeiling = useAppStore((s) => s.setSliderCeiling);
+  const setSliderRangeMode = useAppStore((s) => s.setSliderRangeMode);
+  const applyPercentileMinMax = useAppStore((s) => s.applyPercentileMinMax);
   const resetAutoMinMax = useAppStore((s) => s.resetAutoMinMax);
 
   const [draftMin, setDraftMin] = useState<string>(() => formatRangeNum(minMax.min, isFloat));
   const [draftMax, setDraftMax] = useState<string>(() => formatRangeNum(minMax.max, isFloat));
+  const [draftPct, setDraftPct] = useState<string>(() => String(percentileClip));
   const editingMinRef = useRef(false);
   const editingMaxRef = useRef(false);
+  const editingPctRef = useRef(false);
+
+  const minInputRef = useRef<HTMLInputElement | null>(null);
+  const maxInputRef = useRef<HTMLInputElement | null>(null);
+  const pctInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!editingMinRef.current) {
@@ -251,54 +320,105 @@ const MinMaxSliderGroup: React.FC<MinMaxSliderGroupProps> = ({
     }
   }, [minMax.max, isFloat]);
 
-  const handleMinChange = (nextVal: number) => {
-    if (isFloat) {
-      if (!Number.isFinite(nextVal)) return;
-      setMinMax(side, Math.min(nextVal, minMax.max), minMax.max);
-      return;
+  useEffect(() => {
+    if (!editingPctRef.current) {
+      setDraftPct(String(percentileClip));
     }
-    const safeMin = Math.max(0, Math.min(nextVal, minMax.max));
-    setMinMax(side, safeMin, minMax.max);
-  };
+  }, [percentileClip]);
 
-  const handleMaxChange = (nextVal: number) => {
-    if (isFloat) {
-      if (!Number.isFinite(nextVal)) return;
-      setMinMax(side, minMax.min, Math.max(nextVal, minMax.min));
-      return;
+  const anchorMin = fitAnchorBounds?.min ?? actualMin;
+  const anchorMax = fitAnchorBounds?.max ?? actualMax;
+
+  const { min: trackMin, max: trackMax } = useMemo(() => {
+    if (isFloat || sliderRangeMode === 'fit') {
+      return computeAdaptiveTrackBounds(
+        { min: anchorMin, max: anchorMax },
+        { min: minMax.min, max: minMax.max },
+        isFloat
+      );
     }
-    const safeMax = Math.min(65535, Math.max(nextVal, minMax.min));
-    setMinMax(side, minMax.min, safeMax);
-  };
+    return { min: 0, max: minMax.sliderCeiling };
+  }, [isFloat, sliderRangeMode, anchorMin, anchorMax, minMax.min, minMax.max, minMax.sliderCeiling]);
 
-  const commitFloatMin = () => {
+  const histogram = useMemo(
+    () => computeTrackHistogram(framesForHistogram, trackMin, trackMax, 64),
+    [framesForHistogram, trackMin, trackMax]
+  );
+
+  const commitMin = () => {
     editingMinRef.current = false;
-    const parsed = Number(draftMin.trim());
-    if (Number.isFinite(parsed)) {
-      const clamped = Math.min(parsed, minMax.max);
+    const trimmed = draftMin.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== '' && Number.isFinite(parsed)) {
+      const clamped = isFloat
+        ? Math.min(parsed, minMax.max)
+        : Math.max(0, Math.min(Math.round(parsed), minMax.max));
       setMinMax(side, clamped, minMax.max);
-      setDraftMin(formatRangeNum(clamped, true));
+      setDraftMin(formatRangeNum(clamped, isFloat));
     } else {
-      setDraftMin(formatRangeNum(minMax.min, true));
+      setDraftMin(formatRangeNum(minMax.min, isFloat));
     }
   };
 
-  const commitFloatMax = () => {
+  const commitMax = () => {
     editingMaxRef.current = false;
-    const parsed = Number(draftMax.trim());
-    if (Number.isFinite(parsed)) {
-      const clamped = Math.max(parsed, minMax.min);
+    const trimmed = draftMax.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== '' && Number.isFinite(parsed)) {
+      const clamped = isFloat
+        ? Math.max(parsed, minMax.min)
+        : Math.min(65535, Math.max(Math.round(parsed), minMax.min));
       setMinMax(side, minMax.min, clamped);
-      setDraftMax(formatRangeNum(clamped, true));
+      setDraftMax(formatRangeNum(clamped, isFloat));
     } else {
-      setDraftMax(formatRangeNum(minMax.max, true));
+      setDraftMax(formatRangeNum(minMax.max, isFloat));
     }
   };
 
-  const floatFloor = Math.min(actualMin, minMax.min);
-  const floatCeilRaw = Math.max(actualMax, minMax.max);
-  const floatCeil = floatCeilRaw > floatFloor ? floatCeilRaw : floatFloor + 1;
-  const floatStep = Math.max((floatCeil - floatFloor) / 1000, 1e-6);
+  const commitPct = () => {
+    editingPctRef.current = false;
+    const trimmed = draftPct.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== '' && Number.isFinite(parsed)) {
+      const clamped = clampPercentileValue(parsed);
+      setDraftPct(String(clamped));
+      if (clamped !== percentileClip) {
+        applyPercentileMinMax(side, clamped);
+      }
+    } else {
+      setDraftPct(String(percentileClip));
+    }
+  };
+
+  const stepMinBy = (dir: 1 | -1, shiftKey: boolean) => {
+    const step = computeWheelStep(trackMax - trackMin, isFloat, shiftKey);
+    const nextMin = isFloat
+      ? Math.min(minMax.min + dir * step, minMax.max)
+      : Math.max(0, Math.min(Math.round(minMax.min + dir * step), minMax.max));
+    setMinMax(side, nextMin, minMax.max);
+    setDraftMin(formatRangeNum(nextMin, isFloat));
+  };
+
+  const stepMaxBy = (dir: 1 | -1, shiftKey: boolean) => {
+    const step = computeWheelStep(trackMax - trackMin, isFloat, shiftKey);
+    const nextMax = isFloat
+      ? Math.max(minMax.max + dir * step, minMax.min)
+      : Math.min(65535, Math.max(Math.round(minMax.max + dir * step), minMax.min));
+    setMinMax(side, minMax.min, nextMax);
+    setDraftMax(formatRangeNum(nextMax, isFloat));
+  };
+
+  const stepPctBy = (dir: 1 | -1, shiftKey: boolean) => {
+    const step = shiftKey ? 0.1 : 0.5;
+    const nextRaw = Math.round((percentileClip + dir * step) * 1000) / 1000;
+    const nextPct = clampPercentileValue(Math.max(1, Math.min(100, nextRaw)));
+    setDraftPct(String(nextPct));
+    applyPercentileMinMax(side, nextPct);
+  };
+
+  useNonPassiveWheel(minInputRef, stepMinBy);
+  useNonPassiveWheel(maxInputRef, stepMaxBy);
+  useNonPassiveWheel(pctInputRef, stepPctBy);
 
   const formattedActualMin = formatRangeNum(actualMin, isFloat);
   const formattedActualMax = formatRangeNum(actualMax, isFloat);
@@ -311,134 +431,123 @@ const MinMaxSliderGroup: React.FC<MinMaxSliderGroupProps> = ({
         {minMax.isManualLocked ? '锁定' : '自动'}
       </Badge>
 
-      {/* Min slider & numeric input */}
+      {/* [Min input] [DualRangeSlider] [Max input] */}
       <div className="flex items-center gap-1.5">
-        <span className="text-[var(--muted-foreground)] text-[11px]">Min</span>
         <input
-          type="range"
-          min={isFloat ? floatFloor : 0}
-          max={isFloat ? floatCeil : minMax.sliderCeiling}
-          step={isFloat ? floatStep : 1}
-          value={isFloat ? Math.min(Math.max(minMax.min, floatFloor), floatCeil) : Math.min(minMax.min, minMax.sliderCeiling)}
-          onChange={(e) => handleMinChange(Number(e.target.value))}
-          className="ivc-slider w-20 sm:w-24"
+          ref={minInputRef}
+          type="text"
+          inputMode={isFloat ? 'decimal' : 'numeric'}
+          aria-label="Min"
+          value={draftMin}
+          onFocus={() => {
+            editingMinRef.current = true;
+          }}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraftMin(raw);
+            const trimmed = raw.trim();
+            if (isIncompleteNumericDraft(trimmed, isFloat)) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed)) return;
+            if (isFloat) {
+              if (parsed <= minMax.max) {
+                setMinMax(side, parsed, minMax.max);
+              }
+            } else if (
+              Number.isInteger(parsed) &&
+              parsed >= 0 &&
+              parsed <= Math.min(65535, minMax.max)
+            ) {
+              setMinMax(side, parsed, minMax.max);
+            }
+          }}
+          onBlur={commitMin}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              stepMinBy(1, e.shiftKey);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              stepMinBy(-1, e.shiftKey);
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              commitMin();
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              editingMinRef.current = false;
+              setDraftMin(formatRangeNum(minMax.min, isFloat));
+              e.currentTarget.blur();
+            }
+          }}
+          title="窗口下限 Min（支持滚轮与方向键，按住 Shift 精细微调）"
+          className={`app-no-drag h-6 ${
+            isFloat ? 'w-[70px]' : 'w-[60px]'
+          } px-1.5 text-center rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]`}
         />
-        {isFloat ? (
-          <input
-            type="text"
-            inputMode="decimal"
-            value={draftMin}
-            onFocus={() => {
-              editingMinRef.current = true;
-            }}
-            onChange={(e) => {
-              const raw = e.target.value;
-              setDraftMin(raw);
-              const trimmed = raw.trim();
-              if (
-                trimmed !== '' &&
-                trimmed !== '-' &&
-                trimmed !== '+' &&
-                !trimmed.endsWith('.') &&
-                !/[eE][+-]?$/.test(trimmed)
-              ) {
-                const parsed = Number(trimmed);
-                if (Number.isFinite(parsed) && parsed <= minMax.max) {
-                  setMinMax(side, parsed, minMax.max);
-                }
-              }
-            }}
-            onBlur={commitFloatMin}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                commitFloatMin();
-                e.currentTarget.blur();
-              } else if (e.key === 'Escape') {
-                editingMinRef.current = false;
-                setDraftMin(formatRangeNum(minMax.min, true));
-                e.currentTarget.blur();
-              }
-            }}
-            className="h-6 w-[74px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
-          />
-        ) : (
-          <input
-            type="number"
-            min={0}
-            max={65535}
-            value={minMax.min}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed)) handleMinChange(parsed);
-            }}
-            className="no-spinner h-6 w-[66px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
-          />
-        )}
-      </div>
 
-      {/* Max slider & numeric input */}
-      <div className="flex items-center gap-1.5">
-        <span className="text-[var(--muted-foreground)] text-[11px]">Max</span>
-        <input
-          type="range"
-          min={isFloat ? floatFloor : 0}
-          max={isFloat ? floatCeil : minMax.sliderCeiling}
-          step={isFloat ? floatStep : 1}
-          value={isFloat ? Math.min(Math.max(minMax.max, floatFloor), floatCeil) : Math.min(minMax.max, minMax.sliderCeiling)}
-          onChange={(e) => handleMaxChange(Number(e.target.value))}
-          className="ivc-slider w-20 sm:w-24"
+        <DualRangeSlider
+          minValue={minMax.min}
+          maxValue={minMax.max}
+          trackMin={trackMin}
+          trackMax={trackMax}
+          isFloat={isFloat}
+          histogram={histogram}
+          onChange={(nextMin, nextMax) => setMinMax(side, nextMin, nextMax)}
         />
-        {isFloat ? (
-          <input
-            type="text"
-            inputMode="decimal"
-            value={draftMax}
-            onFocus={() => {
-              editingMaxRef.current = true;
-            }}
-            onChange={(e) => {
-              const raw = e.target.value;
-              setDraftMax(raw);
-              const trimmed = raw.trim();
-              if (
-                trimmed !== '' &&
-                trimmed !== '-' &&
-                trimmed !== '+' &&
-                !trimmed.endsWith('.') &&
-                !/[eE][+-]?$/.test(trimmed)
-              ) {
-                const parsed = Number(trimmed);
-                if (Number.isFinite(parsed) && parsed >= minMax.min) {
-                  setMinMax(side, minMax.min, parsed);
-                }
+
+        <input
+          ref={maxInputRef}
+          type="text"
+          inputMode={isFloat ? 'decimal' : 'numeric'}
+          aria-label="Max"
+          value={draftMax}
+          onFocus={() => {
+            editingMaxRef.current = true;
+          }}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraftMax(raw);
+            const trimmed = raw.trim();
+            if (isIncompleteNumericDraft(trimmed, isFloat)) return;
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed)) return;
+            if (isFloat) {
+              if (parsed >= minMax.min) {
+                setMinMax(side, minMax.min, parsed);
               }
-            }}
-            onBlur={commitFloatMax}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                commitFloatMax();
-                e.currentTarget.blur();
-              } else if (e.key === 'Escape') {
-                editingMaxRef.current = false;
-                setDraftMax(formatRangeNum(minMax.max, true));
-                e.currentTarget.blur();
-              }
-            }}
-            className="h-6 w-[74px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
-          />
-        ) : (
-          <input
-            type="number"
-            min={0}
-            max={65535}
-            value={minMax.max}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed)) handleMaxChange(parsed);
-            }}
-            className="no-spinner h-6 w-[66px] px-2 rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]"
-          />
-        )}
+            } else if (
+              Number.isInteger(parsed) &&
+              parsed >= minMax.min &&
+              parsed <= 65535
+            ) {
+              setMinMax(side, minMax.min, parsed);
+            }
+          }}
+          onBlur={commitMax}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              stepMaxBy(1, e.shiftKey);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              stepMaxBy(-1, e.shiftKey);
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              commitMax();
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              editingMaxRef.current = false;
+              setDraftMax(formatRangeNum(minMax.max, isFloat));
+              e.currentTarget.blur();
+            }
+          }}
+          title="窗口上限 Max（支持滚轮与方向键，按住 Shift 精细微调）"
+          className={`app-no-drag h-6 ${
+            isFloat ? 'w-[70px]' : 'w-[60px]'
+          } px-1.5 text-center rounded-md bg-[var(--muted)]/80 border border-[var(--border)] text-[var(--foreground)] tabular-nums text-[11px] outline-none focus:border-[var(--ring)]`}
+        />
       </div>
 
       {/* Ceiling presets or float quick presets */}
@@ -468,11 +577,73 @@ const MinMaxSliderGroup: React.FC<MinMaxSliderGroupProps> = ({
       ) : (
         <SegmentedControl
           size="xs"
-          value={String(minMax.sliderCeiling)}
-          onChange={(val) => setSliderCeiling(side, Number(val) as SliderCeiling)}
-          options={CEILING_OPTIONS}
+          ariaLabel="滑块量程档位"
+          value={sliderRangeMode === 'fit' ? 'fit' : String(minMax.sliderCeiling)}
+          onChange={(val) =>
+            setSliderRangeMode(side, val === 'fit' ? 'fit' : (Number(val) as SliderCeiling))
+          }
+          options={UINT16_RANGE_OPTIONS}
         />
       )}
+
+      {/* Editable percentile outlier clip capsule */}
+      <div className="app-no-drag h-6 inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--island)]/75 overflow-hidden shadow-2xs">
+        <button
+          type="button"
+          onClick={() => applyPercentileMinMax(side)}
+          title={`裁剪头尾离群极值，保留中心 ${percentileClip}% 像素`}
+          className="app-no-drag h-full px-2.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-[var(--muted)]/80 active:bg-[var(--selection)] transition-colors cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]/40"
+        >
+          去极值
+        </button>
+        <div className="w-px h-3.5 bg-[var(--border)] shrink-0" />
+        <label
+          className="app-no-drag inline-flex items-center h-full pr-2 pl-1 text-[11px] text-[var(--muted-foreground)] cursor-text"
+          title="输入保留像素百分比 (1~100%)，滚轮或方向键步进调整（Shift 0.1% 精调）"
+        >
+          <input
+            ref={pctInputRef}
+            type="text"
+            inputMode="decimal"
+            aria-label="去极值保留百分比"
+            value={draftPct}
+            onFocus={() => {
+              editingPctRef.current = true;
+            }}
+            onChange={(e) => setDraftPct(e.target.value)}
+            onBlur={commitPct}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                stepPctBy(1, e.shiftKey);
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                stepPctBy(-1, e.shiftKey);
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                editingPctRef.current = false;
+                const trimmed = draftPct.trim();
+                const parsed = Number(trimmed);
+                if (trimmed !== '' && Number.isFinite(parsed)) {
+                  const clamped = clampPercentileValue(parsed);
+                  setDraftPct(String(clamped));
+                  applyPercentileMinMax(side, clamped);
+                } else {
+                  setDraftPct(String(percentileClip));
+                }
+                e.currentTarget.blur();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                editingPctRef.current = false;
+                setDraftPct(String(percentileClip));
+                e.currentTarget.blur();
+              }
+            }}
+            className="app-no-drag w-[42px] h-full bg-transparent text-center tabular-nums text-[11px] text-[var(--foreground)] outline-none"
+          />
+          <span className="select-none opacity-75">%</span>
+        </label>
+      </div>
 
       <Button
         type="button"
@@ -500,6 +671,10 @@ export const InspectorBar: React.FC = () => {
   const right = useAppStore((s) => s.right);
   const toggleLinkMinMax = useAppStore((s) => s.toggleLinkMinMax);
   const setMinMaxScope = useAppStore((s) => s.setMinMaxScope);
+
+  const linkedFrames = useMemo(() => [left.frame, right.frame], [left.frame, right.frame]);
+  const leftFrames = useMemo(() => [left.frame], [left.frame]);
+  const rightFrames = useMemo(() => [right.frame], [right.frame]);
 
   const leftIsRaw =
     Boolean(left.filePath && isRawExtension(getFileExtension(left.filePath))) ||
@@ -678,6 +853,9 @@ export const InspectorBar: React.FC = () => {
               actualMin={Math.min(leftBounds.min, rightBounds.min)}
               actualMax={Math.max(leftBounds.max, rightBounds.max)}
               isFloat={leftFloat}
+              framesForHistogram={linkedFrames}
+              sliderRangeMode={left.sliderRangeMode}
+              fitAnchorBounds={left.fitAnchorBounds}
             />
           ) : (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -690,6 +868,9 @@ export const InspectorBar: React.FC = () => {
                   actualMin={leftBounds.min}
                   actualMax={leftBounds.max}
                   isFloat={leftFloat}
+                  framesForHistogram={leftFrames}
+                  sliderRangeMode={left.sliderRangeMode}
+                  fitAnchorBounds={left.fitAnchorBounds}
                 />
               )}
               {rightDynamic && rightBounds && (
@@ -701,6 +882,9 @@ export const InspectorBar: React.FC = () => {
                   actualMin={rightBounds.min}
                   actualMax={rightBounds.max}
                   isFloat={rightFloat}
+                  framesForHistogram={rightFrames}
+                  sliderRangeMode={right.sliderRangeMode}
+                  fitAnchorBounds={right.fitAnchorBounds}
                 />
               )}
             </div>

@@ -18,6 +18,7 @@ import {
   SampleType,
   Side,
   SliderCeiling,
+  SliderRangeMode,
   ThemeMode,
   ViewMode
 } from '@shared/types';
@@ -31,6 +32,11 @@ import { inferRawConfigFromFilename } from '@shared/rawInference';
 import { computePairedStep } from '@shared/pairing';
 import { decodeImageFile } from '@renderer/services/decoder';
 import { computeTargetSize, PixelInspectionResult } from '@renderer/engine/pixelInspector';
+import {
+  clampPercentileValue,
+  computeAdaptiveTrackBounds,
+  computePercentileRange
+} from '@renderer/engine/histogram';
 
 export interface GlobalMinMaxState {
   status: 'idle' | 'scanning' | 'ready' | 'error';
@@ -50,6 +56,8 @@ export interface SideSlotState {
   dirFiles: DirectoryEntryNode[];
   currentFileIndex: number;
   minMax: MinMaxWindow;
+  sliderRangeMode: SliderRangeMode;
+  fitAnchorBounds: { min: number; max: number } | null;
   globalMinMax: GlobalMinMaxState;
   loading: boolean;
 }
@@ -78,6 +86,7 @@ export interface AppState {
   showFloatingHud: boolean;
   linkMinMax: boolean;
   minMaxScope: MinMaxScope;
+  percentileClip: number;
   frameOffset: number;
   pinFrameOffset: boolean;
   syncFrameCursor: number;
@@ -129,6 +138,9 @@ export interface AppActions {
   applyRawConfig: (side: Side, config: RawParseConfig) => Promise<void>;
   setMinMax: (side: Side, min: number, max: number) => void;
   setSliderCeiling: (side: Side, ceiling: SliderCeiling) => void;
+  setSliderRangeMode: (side: Side, mode: 'fit' | SliderCeiling) => void;
+  setPercentileClip: (percent: number) => void;
+  applyPercentileMinMax: (side?: Side, percentOverride?: number) => void;
   resetAutoMinMax: (side?: Side) => void;
   stepFiles: (delta: -1 | 1) => Promise<void>;
   stepFramesOrFiles: (delta: -1 | 1) => Promise<void>;
@@ -374,9 +386,38 @@ function createInitialSideSlot(): SideSlotState {
     dirFiles: [],
     currentFileIndex: -1,
     minMax: createInitialMinMax(),
+    sliderRangeMode: 'fit',
+    fitAnchorBounds: null,
     globalMinMax: createInitialGlobalMinMax(),
     loading: false
   };
+}
+
+function loadSavedPercentileClip(): number {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+      const saved = window.localStorage.getItem('ivc.percentileClip');
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed)) {
+          return clampPercentileValue(parsed);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 99.5;
+}
+
+function savePercentileClip(percent: number): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+      window.localStorage.setItem('ivc.percentileClip', String(percent));
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
 }
 
 function loadSavedThemeMode(): ThemeMode {
@@ -433,6 +474,7 @@ function createInitialState(): AppState {
     showFloatingHud: true,
     linkMinMax: true,
     minMaxScope: 'frame',
+    percentileClip: loadSavedPercentileClip(),
     frameOffset: 0,
     pinFrameOffset: false,
     syncFrameCursor: 0,
@@ -501,8 +543,12 @@ function computeAutoMinMaxFromSampleType(
   };
 }
 
+function isSixteenBitVideoFrame(frame: DecodedImageFrame | null | undefined): boolean {
+  return Boolean(frame && frame.isVideo && !isFloatFrame(frame) && frame.bitDepth === 16);
+}
+
 function computeAutoMinMaxFromFrame(frame: DecodedImageFrame): MinMaxWindow {
-  if (frame.isVideo && !isFloatFrame(frame) && frame.bitDepth === 16) {
+  if (isSixteenBitVideoFrame(frame)) {
     return {
       min: 0,
       max: 65535,
@@ -581,8 +627,18 @@ function applyAutoMinMaxAcrossState(s: AppState): AppState {
         nextState.right,
         nextState.minMaxScope
       );
-      nextState.left = { ...nextState.left, minMax: union };
-      nextState.right = { ...nextState.right, minMax: union };
+      nextState.left = {
+        ...nextState.left,
+        minMax: union,
+        sliderRangeMode: 'fit',
+        fitAnchorBounds: null
+      };
+      nextState.right = {
+        ...nextState.right,
+        minMax: union,
+        sliderRangeMode: 'fit',
+        fitAnchorBounds: null
+      };
     }
     return nextState;
   }
@@ -592,7 +648,9 @@ function applyAutoMinMaxAcrossState(s: AppState): AppState {
     if (slot.frame && !slot.minMax.isManualLocked) {
       nextState[target] = {
         ...slot,
-        minMax: computeAutoMinMaxForSlot(slot, nextState.minMaxScope)
+        minMax: computeAutoMinMaxForSlot(slot, nextState.minMaxScope),
+        sliderRangeMode: 'fit',
+        fitAnchorBounds: null
       };
     }
   }
@@ -846,6 +904,7 @@ export const useAppStore = create<AppStore>((set, get) => {
             // Intra-file frame switch: preserve manual lock if locked; otherwise update auto
             if (!latestSlot.minMax.isManualLocked || req.options?.resetMinMaxIfUnlocked) {
               nextSlot.minMax = computeAutoMinMaxForSlot(nextSlot, s.minMaxScope);
+              nextSlot.fitAnchorBounds = null;
             }
 
             const nextState: AppState = {
@@ -863,8 +922,8 @@ export const useAppStore = create<AppStore>((set, get) => {
                   nextState.right,
                   nextState.minMaxScope
                 );
-                nextState.left = { ...nextState.left, minMax: union };
-                nextState.right = { ...nextState.right, minMax: union };
+                nextState.left = { ...nextState.left, minMax: union, fitAnchorBounds: null };
+                nextState.right = { ...nextState.right, minMax: union, fitAnchorBounds: null };
               }
             }
 
@@ -900,12 +959,36 @@ export const useAppStore = create<AppStore>((set, get) => {
               nextState.right,
               nextState.minMaxScope
             );
-            nextState.left = { ...nextState.left, minMax: union };
-            nextState.right = { ...nextState.right, minMax: union };
+            nextState.left = {
+              ...nextState.left,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
+            nextState.right = {
+              ...nextState.right,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
           } else if (nextState.left.minMax.isManualLocked) {
-            nextState.right = { ...nextState.right, minMax: { ...nextState.left.minMax } };
+            nextState.right = {
+              ...nextState.right,
+              minMax: { ...nextState.left.minMax },
+              sliderRangeMode: nextState.left.sliderRangeMode,
+              fitAnchorBounds: nextState.left.fitAnchorBounds
+                ? { ...nextState.left.fitAnchorBounds }
+                : null
+            };
           } else {
-            nextState.left = { ...nextState.left, minMax: { ...nextState.right.minMax } };
+            nextState.left = {
+              ...nextState.left,
+              minMax: { ...nextState.right.minMax },
+              sliderRangeMode: nextState.right.sliderRangeMode,
+              fitAnchorBounds: nextState.right.fitAnchorBounds
+                ? { ...nextState.right.fitAnchorBounds }
+                : null
+            };
           }
         }
         nextState.viewport = computeFitViewport(nextState);
@@ -988,12 +1071,36 @@ export const useAppStore = create<AppStore>((set, get) => {
               nextState.right,
               nextState.minMaxScope
             );
-            nextState.left = { ...nextState.left, minMax: union };
-            nextState.right = { ...nextState.right, minMax: union };
+            nextState.left = {
+              ...nextState.left,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
+            nextState.right = {
+              ...nextState.right,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
           } else if (nextState.left.minMax.isManualLocked) {
-            nextState.right = { ...nextState.right, minMax: { ...nextState.left.minMax } };
+            nextState.right = {
+              ...nextState.right,
+              minMax: { ...nextState.left.minMax },
+              sliderRangeMode: nextState.left.sliderRangeMode,
+              fitAnchorBounds: nextState.left.fitAnchorBounds
+                ? { ...nextState.left.fitAnchorBounds }
+                : null
+            };
           } else {
-            nextState.left = { ...nextState.left, minMax: { ...nextState.right.minMax } };
+            nextState.left = {
+              ...nextState.left,
+              minMax: { ...nextState.right.minMax },
+              sliderRangeMode: nextState.right.sliderRangeMode,
+              fitAnchorBounds: nextState.right.fitAnchorBounds
+                ? { ...nextState.right.fitAnchorBounds }
+                : null
+            };
           }
         }
         return nextState;
@@ -1007,11 +1114,19 @@ export const useAppStore = create<AppStore>((set, get) => {
           minMaxScope,
           left:
             isDynamicRangeFrame(s.left.frame) && !s.left.frame?.isVideo
-              ? { ...s.left, minMax: { ...s.left.minMax, isManualLocked: false } }
+              ? {
+                  ...s.left,
+                  minMax: { ...s.left.minMax, isManualLocked: false },
+                  fitAnchorBounds: null
+                }
               : s.left,
           right:
             isDynamicRangeFrame(s.right.frame) && !s.right.frame?.isVideo
-              ? { ...s.right, minMax: { ...s.right.minMax, isManualLocked: false } }
+              ? {
+                  ...s.right,
+                  minMax: { ...s.right.minMax, isManualLocked: false },
+                  fitAnchorBounds: null
+                }
               : s.right
         };
         return applyAutoMinMaxAcrossState(clearedState);
@@ -1207,6 +1322,9 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
 
       set((s) => {
+        const initialRangeMode: SliderRangeMode = isSixteenBitVideoFrame(decodeResult.frame)
+          ? 'ceiling'
+          : 'fit';
         const nextSlot: SideSlotState = {
           ...s[side],
           frame: decodeResult.frame,
@@ -1216,6 +1334,8 @@ export const useAppStore = create<AppStore>((set, get) => {
           dirFiles,
           currentFileIndex,
           minMax: computeAutoMinMaxFromFrame(decodeResult.frame),
+          sliderRangeMode: initialRangeMode,
+          fitAnchorBounds: null,
           loading: false
         };
 
@@ -1234,17 +1354,33 @@ export const useAppStore = create<AppStore>((set, get) => {
               nextState.right,
               nextState.minMaxScope
             );
-            nextState.left = { ...nextState.left, minMax: union, loading: false };
-            nextState.right = { ...nextState.right, minMax: union, loading: false };
+            nextState.left = {
+              ...nextState.left,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null,
+              loading: false
+            };
+            nextState.right = {
+              ...nextState.right,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null,
+              loading: false
+            };
           } else if (nextSlot.minMax.isManualLocked) {
             nextState[otherSideOf(side)] = {
               ...nextState[otherSideOf(side)],
-              minMax: { ...nextSlot.minMax }
+              minMax: { ...nextSlot.minMax },
+              sliderRangeMode: nextSlot.sliderRangeMode,
+              fitAnchorBounds: nextSlot.fitAnchorBounds ? { ...nextSlot.fitAnchorBounds } : null
             };
           } else {
             nextState[side] = {
               ...nextSlot,
-              minMax: { ...other.minMax }
+              minMax: { ...other.minMax },
+              sliderRangeMode: other.sliderRangeMode,
+              fitAnchorBounds: other.fitAnchorBounds ? { ...other.fitAnchorBounds } : null
             };
           }
         }
@@ -1411,7 +1547,9 @@ export const useAppStore = create<AppStore>((set, get) => {
             ...s,
             [side]: {
               ...updatedSlot,
-              minMax: computeAutoMinMaxForSlot(updatedSlot, s.minMaxScope)
+              minMax: computeAutoMinMaxForSlot(updatedSlot, s.minMaxScope),
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
             }
           };
           if (isLinkedDynamicPair(nextState) && nextState.left.frame && nextState.right.frame) {
@@ -1420,8 +1558,18 @@ export const useAppStore = create<AppStore>((set, get) => {
               nextState.right,
               nextState.minMaxScope
             );
-            nextState.left = { ...nextState.left, minMax: union };
-            nextState.right = { ...nextState.right, minMax: union };
+            nextState.left = {
+              ...nextState.left,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
+            nextState.right = {
+              ...nextState.right,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            };
           }
           return nextState;
         });
@@ -1502,17 +1650,200 @@ export const useAppStore = create<AppStore>((set, get) => {
 
         if (isLinkedDynamicPair(s)) {
           return {
-            left: { ...s.left, minMax: { ...nextWindow } },
-            right: { ...s.right, minMax: { ...nextWindow } }
+            left: {
+              ...s.left,
+              minMax: { ...nextWindow },
+              sliderRangeMode: 'ceiling',
+              fitAnchorBounds: null
+            },
+            right: {
+              ...s.right,
+              minMax: { ...nextWindow },
+              sliderRangeMode: 'ceiling',
+              fitAnchorBounds: null
+            }
           };
         }
 
         return {
           [side]: {
             ...slot,
-            minMax: nextWindow
+            minMax: nextWindow,
+            sliderRangeMode: 'ceiling',
+            fitAnchorBounds: null
           }
         };
+      });
+    },
+
+    setSliderRangeMode: (side, mode) => {
+      if (mode !== 'fit') {
+        get().setSliderCeiling(side, mode);
+        return;
+      }
+
+      set((s) => {
+        if (isLinkedDynamicPair(s) && s.left.frame && s.right.frame) {
+          const pairIsFloat = isFloatFrame(s.left.frame) && isFloatFrame(s.right.frame);
+          const leftBounds = getEffectiveAutoBounds(s.left, s.minMaxScope);
+          const rightBounds = getEffectiveAutoBounds(s.right, s.minMaxScope);
+
+          let nextLeftMinMax = s.left.minMax;
+          let nextRightMinMax = s.right.minMax;
+
+          if (!pairIsFloat && leftBounds && rightBounds) {
+            const anchorBounds = {
+              min: Math.min(leftBounds.min, rightBounds.min),
+              max: Math.max(leftBounds.max, rightBounds.max)
+            };
+            const baseTrack = computeAdaptiveTrackBounds(anchorBounds, anchorBounds, false);
+            const curMin = Math.min(s.left.minMax.min, s.right.minMax.min);
+            const curMax = Math.max(s.left.minMax.max, s.right.minMax.max);
+            if (curMin < baseTrack.min || curMax > baseTrack.max) {
+              const converged = normalizeAutoRange(anchorBounds.min, anchorBounds.max);
+              const convergedCeiling = chooseCeiling(converged.max);
+              nextLeftMinMax = {
+                ...s.left.minMax,
+                min: converged.min,
+                max: converged.max,
+                sliderCeiling: convergedCeiling
+              };
+              nextRightMinMax = {
+                ...s.right.minMax,
+                min: converged.min,
+                max: converged.max,
+                sliderCeiling: convergedCeiling
+              };
+            }
+          }
+
+          return {
+            left: {
+              ...s.left,
+              minMax: nextLeftMinMax,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            },
+            right: {
+              ...s.right,
+              minMax: nextRightMinMax,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            }
+          };
+        }
+
+        const slot = s[side];
+        let nextMinMax = slot.minMax;
+        if (slot.frame && !isFloatFrame(slot.frame) && getFrameSampleType(slot.frame) === 'uint16') {
+          const anchorBounds = getEffectiveAutoBounds(slot, s.minMaxScope);
+          if (anchorBounds) {
+            const baseTrack = computeAdaptiveTrackBounds(anchorBounds, anchorBounds, false);
+            if (slot.minMax.min < baseTrack.min || slot.minMax.max > baseTrack.max) {
+              const converged = normalizeAutoRange(anchorBounds.min, anchorBounds.max);
+              nextMinMax = {
+                ...slot.minMax,
+                min: converged.min,
+                max: converged.max,
+                sliderCeiling: chooseCeiling(converged.max)
+              };
+            }
+          }
+        }
+
+        return {
+          [side]: {
+            ...slot,
+            minMax: nextMinMax,
+            sliderRangeMode: 'fit',
+            fitAnchorBounds: null
+          }
+        };
+      });
+    },
+
+    setPercentileClip: (percent) => {
+      const clamped = clampPercentileValue(percent);
+      savePercentileClip(clamped);
+      set({ percentileClip: clamped });
+    },
+
+    applyPercentileMinMax: (side, percentOverride) => {
+      const hasOverride = percentOverride !== undefined;
+      const pct = clampPercentileValue(hasOverride ? percentOverride : get().percentileClip);
+      if (hasOverride) {
+        savePercentileClip(pct);
+      }
+
+      set((s) => {
+        const baseUpdate: Partial<AppState> = hasOverride ? { percentileClip: pct } : {};
+
+        if (isLinkedDynamicPair(s) && s.left.frame && s.right.frame) {
+          const leftRange = computePercentileRange(s.left.frame, pct);
+          const rightRange = computePercentileRange(s.right.frame, pct);
+          const min = Math.min(leftRange.min, rightRange.min);
+          const max = Math.max(leftRange.max, rightRange.max);
+          const pairIsFloat = isFloatFrame(s.left.frame) && isFloatFrame(s.right.frame);
+          const nextWindow: MinMaxWindow = pairIsFloat
+            ? {
+                min,
+                max,
+                sliderCeiling: s.left.minMax.sliderCeiling,
+                isManualLocked: true
+              }
+            : {
+                min,
+                max,
+                sliderCeiling: chooseCeiling(max),
+                isManualLocked: true
+              };
+          const anchor = { min, max };
+
+          return {
+            ...baseUpdate,
+            left: {
+              ...s.left,
+              minMax: { ...nextWindow },
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: { ...anchor }
+            },
+            right: {
+              ...s.right,
+              minMax: { ...nextWindow },
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: { ...anchor }
+            }
+          };
+        }
+
+        const sidesToApply: Side[] = side ? [side] : ['left', 'right'];
+        const nextState: Partial<AppState> = { ...baseUpdate };
+        for (const target of sidesToApply) {
+          const slot = s[target];
+          if (!slot.frame || !isDynamicRangeFrame(slot.frame)) continue;
+          const range = computePercentileRange(slot.frame, pct);
+          const targetIsFloat = isFloatFrame(slot.frame);
+          const nextWindow: MinMaxWindow = targetIsFloat
+            ? {
+                min: range.min,
+                max: range.max,
+                sliderCeiling: slot.minMax.sliderCeiling,
+                isManualLocked: true
+              }
+            : {
+                min: range.min,
+                max: range.max,
+                sliderCeiling: chooseCeiling(range.max),
+                isManualLocked: true
+              };
+          nextState[target] = {
+            ...slot,
+            minMax: nextWindow,
+            sliderRangeMode: 'fit',
+            fitAnchorBounds: { min: range.min, max: range.max }
+          };
+        }
+        return nextState;
       });
     },
 
@@ -1521,8 +1852,18 @@ export const useAppStore = create<AppStore>((set, get) => {
         if (isLinkedDynamicPair(s) && s.left.frame && s.right.frame) {
           const union = computeUnionAutoMinMaxForSlots(s.left, s.right, s.minMaxScope);
           return {
-            left: { ...s.left, minMax: union },
-            right: { ...s.right, minMax: union }
+            left: {
+              ...s.left,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            },
+            right: {
+              ...s.right,
+              minMax: union,
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
+            }
           };
         }
 
@@ -1540,7 +1881,9 @@ export const useAppStore = create<AppStore>((set, get) => {
                     slot.frame.actualMin,
                     slot.frame.actualMax
                   )
-                : computeAutoMinMaxForSlot(slot, s.minMaxScope)
+                : computeAutoMinMaxForSlot(slot, s.minMaxScope),
+              sliderRangeMode: 'fit',
+              fitAnchorBounds: null
             };
           }
         }
@@ -1726,7 +2069,10 @@ export const useAppStore = create<AppStore>((set, get) => {
       inFlightFramePump.right = null;
       cancelScanForSide('left');
       cancelScanForSide('right');
-      set(createInitialState());
+      set({
+        ...createInitialState(),
+        percentileClip: 99.5
+      });
     }
   };
 });

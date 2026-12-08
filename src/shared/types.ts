@@ -8,6 +8,7 @@ export type RawBitDepth = 8 | 16 | 32;
 export type Endianness = 'le' | 'be';
 export type ColorModel = 'gray' | 'rgb' | 'rgba';
 export type SliderCeiling = 1023 | 4095 | 16383 | 65535;
+export type SliderRangeMode = 'fit' | 'ceiling';
 
 export interface RawParseConfig {
   width: number;
