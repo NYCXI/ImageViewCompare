@@ -2,6 +2,7 @@
   "name": "image-view-compare",
   "version": "1.0.1",
   "description": "Cross-platform high-precision image viewer and side-by-side / split-curtain comparison tool supporting 8/16-bit PNG, JPEG, BMP, WebP and multi-frame YUV400 RAW streams.",
+  "homepage": "https://github.com/NYCXI/ImageViewCompare",
   "main": "./out/main/index.js",
   "author": "ImageViewCompare",
   "license": "MIT",
